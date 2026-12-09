@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "ai-boat",
-  "main": "src/index.js",
+  "main": "index.js",
   "compatibility_date": "2026-04-07",
   "durable_objects": {
     "bindings": [{ "name": "FEED_HUB", "class_name": "FeedHub" }]

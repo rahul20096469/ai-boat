@@ -318,6 +318,7 @@ export default {
           headers,
         );
       }
+try {
 
       return json({ error: "not found" }, 404, headers);
     } catch (error) {

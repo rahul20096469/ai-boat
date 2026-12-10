@@ -8,7 +8,7 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FeedHub"] }],
   "vars": {
-    "ALLOWED_ORIGIN": "https://YOURNAME.github.io",
+      "ALLOWED_ORIGIN": "https://rahul20096469.github.io",
     "UPSTOX_PLUS": "false"
   },
   "observability": { "enabled": true }

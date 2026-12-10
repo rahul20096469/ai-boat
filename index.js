@@ -1,780 +1,237 @@
 // ai-boat: Upstox Market Data Feed V3 -> Cloudflare Durable Object -> dashboard WebSocket.
-// READ-ONLY market data. No order-placement functionality is included.
+// READ-ONLY market data. This Worker contains no order-placement code at all.
+import { DurableObject } from 'cloudflare:workers';
+import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './proto.js';
+import fixtures from './fixtures.js';
 
-import { DurableObject } from "cloudflare:workers";
-import {
-  decodeFeedResponse,
-  normalize,
-  selfTest,
-  INSTRUMENT_KEY_RE,
-} from "./proto.js";
-import fixtures from "./fixtures.js";
+const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
+const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
+const MAX_CLIENTS = 5, MAX_KEYS_PER_CLIENT = 200, MAX_HUB_KEYS = 1000, MAX_HUB_FULL = 300, MAX_D30 = 50;
+const errMsg = e => String((e && e.message) || e).slice(0, 200);
+const json = (o, s = 200, h = {}) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...h } });
 
-const WORKER_NAME = "ai-boat";
-const TOKEN_SECRET_NAME = "AI_BOAT_UPSTOX_ANALYTICS_TOKEN";
-const AUTH_URL =
-  "https://api.upstox.com/v3/feed/market-data-feed/authorize";
-
-const MODE_RANK = {
-  ltpc: 0,
-  option_greeks: 1,
-  full: 2,
-  full_d30: 3,
-};
-
-const MAX_CLIENTS = 5;
-const MAX_KEYS_PER_CLIENT = 200;
-const MAX_HUB_KEYS = 1000;
-const MAX_HUB_FULL = 300;
-const MAX_D30 = 50;
-
-const encoder = new TextEncoder();
-const errMsg = (error) =>
-  String((error && error.message) || error).slice(0, 200);
-
-function json(data, status = 200, headers = {}) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      ...headers,
-    },
-  });
+function cors(req, env) {
+  const o = req.headers.get('Origin');
+  return o && env.ALLOWED_ORIGIN && o === env.ALLOWED_ORIGIN ? { 'access-control-allow-origin': o, 'access-control-allow-headers': 'x-app-key,content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS', vary: 'Origin' } : {};
 }
-
-function corsHeaders(request, env) {
-  const origin = request.headers.get("Origin");
-  if (
-    origin &&
-    typeof env.ALLOWED_ORIGIN === "string" &&
-    origin === env.ALLOWED_ORIGIN
-  ) {
-    return {
-      "access-control-allow-origin": origin,
-      "access-control-allow-headers": "x-app-key,content-type",
-      "access-control-allow-methods": "GET,POST,OPTIONS",
-      "access-control-max-age": "86400",
-      vary: "Origin",
-    };
-  }
-  return {};
+async function sameKey(a, b) {
+  const e = new TextEncoder(), x = e.encode(String(a)), y = e.encode(String(b));
+  return x.length === y.length && crypto.subtle.timingSafeEqual(x, y);
 }
-
-// Constant-time comparison without relying on a non-standard Web Crypto method.
-function constantTimeEqual(left, right) {
-  const a = encoder.encode(String(left));
-  const b = encoder.encode(String(right));
-  let diff = a.length ^ b.length;
-  const length = Math.max(a.length, b.length);
-  for (let i = 0; i < length; i++) {
-    diff |= (a[i] || 0) ^ (b[i] || 0);
-  }
-  return diff === 0;
+async function authorized(req, url, env) {
+  const k = req.headers.get('x-app-key') || url.searchParams.get('key') || '';
+  return typeof env.CLIENT_KEY === 'string' && env.CLIENT_KEY.length >= 16 && k.length > 0 && await sameKey(k, env.CLIENT_KEY);
 }
-
-function suppliedClientKey(request, url) {
-  return request.headers.get("x-app-key") || url.searchParams.get("key") || "";
-}
-
-function isAuthorized(request, url, env) {
-  const expected = String(env.CLIENT_KEY || "");
-  const supplied = suppliedClientKey(request, url);
-  return (
-    expected.length >= 16 &&
-    supplied.length > 0 &&
-    constantTimeEqual(supplied, expected)
-  );
-}
-
-function tokenFromEnv(env) {
-  return String(env[TOKEN_SECRET_NAME] || "").trim();
-}
-
 export async function upstoxAuthorize(env) {
-  const token = tokenFromEnv(env);
-  if (!token) {
-    return {
-      ok: false,
-      kind: "config",
-      message: `${TOKEN_SECRET_NAME} secret is not set on this Worker`,
-    };
-  }
-
-  let response;
-  try {
-    response = await fetch(AUTH_URL, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-  } catch (error) {
-    return {
-      ok: false,
-      kind: "net",
-      message: `cannot reach Upstox: ${errMsg(error)}`,
-    };
-  }
-
-  if (response.status === 401 || response.status === 403) {
-    return {
-      ok: false,
-      kind: "auth",
-      message: `Upstox rejected the token (HTTP ${response.status}). Check that the Analytics Token is valid and has not expired.`,
-    };
-  }
-  if (response.status === 429) {
-    return {
-      ok: false,
-      kind: "rate",
-      message: "Upstox rate limit reached (HTTP 429)",
-    };
-  }
-  if (!response.ok) {
-    return {
-      ok: false,
-      kind: "net",
-      message: `Upstox authorize failed (HTTP ${response.status})`,
-    };
-  }
-
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    return {
-      ok: false,
-      kind: "net",
-      message: "Upstox authorize response was not valid JSON",
-    };
-  }
-
-  const uri = payload?.data?.authorized_redirect_uri;
-  let parsed;
-  try {
-    parsed = new URL(uri);
-  } catch {
-    parsed = null;
-  }
-
-  if (
-    payload?.status !== "success" ||
-    typeof uri !== "string" ||
-    parsed?.protocol !== "wss:" ||
-    !parsed.hostname.endsWith("upstox.com")
-  ) {
-    return {
-      ok: false,
-      kind: "net",
-      message: "authorize response did not contain a valid Upstox WebSocket URL",
-    };
-  }
-
-  // The one-time URL is deliberately never returned to the browser or logs.
-  return { ok: true, uri };
+  const t = String(env.AI_BOAT_UPSTOX_ANALYTICS_TOKEN || '').trim();
+  if (!t) return { ok: false, kind: 'config', message: 'AI_BOAT_UPSTOX_ANALYTICS_TOKEN secret is not set on this Worker' };
+  let r;
+  try { r = await fetch(AUTH_URL, { headers: { Authorization: 'Bearer ' + t, Accept: 'application/json' }, signal: AbortSignal.timeout(10000) }); }
+  catch (e) { return { ok: false, kind: 'net', message: 'cannot reach Upstox: ' + errMsg(e) }; }
+  if (r.status === 401 || r.status === 403) return { ok: false, kind: 'auth', message: 'Upstox rejected the token (HTTP ' + r.status + '). It may be wrong, expired, or replaced by a newly generated token.' };
+  if (r.status === 429) return { ok: false, kind: 'rate', message: 'Upstox rate limit reached (HTTP 429)' };
+  if (!r.ok) return { ok: false, kind: 'net', message: 'Upstox authorize failed (HTTP ' + r.status + ')' };
+  let j; try { j = await r.json(); } catch (e) { return { ok: false, kind: 'net', message: 'authorize response was not JSON' }; }
+  const u = j && j.status === 'success' && j.data && j.data.authorized_redirect_uri;
+  let host = ''; try { host = new URL(u).hostname; } catch (e) { /* invalid */ }
+  if (typeof u !== 'string' || !u.startsWith('wss://') || !host.endsWith('upstox.com')) return { ok: false, kind: 'net', message: 'authorize response had no valid authorized_redirect_uri' };
+  return { ok: true, uri: u };
 }
 
 export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const headers = corsHeaders(request, env);
-
+  async fetch(req, env) {
+    const url = new URL(req.url), p = url.pathname, h = cors(req, env);
     try {
-      if (request.method === "OPTIONS") {
-        return new Response(null, { status: 204, headers });
+      if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: h });
+      if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
+      if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
+      if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
+      if (!await authorized(req, url, env)) return json({ error: 'unauthorized' }, 401, h);
+      const hub = env.FEED_HUB.getByName('main');
+      if (p === '/ws') {
+        if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket upgrade', { status: 426 });
+        const o = req.headers.get('Origin');
+        if (o && o !== url.origin && o !== env.ALLOWED_ORIGIN) return new Response('origin not allowed', { status: 403 });
+        return hub.fetch(new Request('https://hub/ws', { headers: { Upgrade: 'websocket' } }));
       }
-
-      if (path === "/health") {
-        return json(
-          {
-            ok: true,
-            worker: WORKER_NAME,
-            time: new Date().toISOString(),
-            dataMode: "read-only",
-          },
-          200,
-          headers,
-        );
-      }
-
-      if (path === "/test") {
-        return new Response(TEST_PAGE, {
-          headers: {
-            "content-type": "text/html; charset=utf-8",
-            "cache-control": "no-store",
-            "content-security-policy":
-              "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:",
-          },
-        });
-      }
-
-      if (!String(env.CLIENT_KEY || "") || String(env.CLIENT_KEY).length < 16) {
-        return json(
-          {
-            error:
-              "CLIENT_KEY secret is missing or shorter than 16 characters. Protected routes are disabled.",
-          },
-          503,
-          headers,
-        );
-      }
-
-      if (!isAuthorized(request, url, env)) {
-        return json({ error: "unauthorized" }, 401, headers);
-      }
-
-      const hub = env.FEED_HUB.getByName("main");
-
-      if (path === "/ws") {
-        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-          return new Response("expected websocket upgrade", {
-            status: 426,
-            headers,
-          });
-        }
-              if (path === "/ws") {
-        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-          return new Response("expected websocket upgrade", {
-            status: 426,
-            headers,
-          });
-        }
-
-        const origin = request.headers.get("Origin");
-        if (
-          origin &&
-          origin !== url.origin &&
-          origin !== env.ALLOWED_ORIGIN
-        ) {
-          return new Response("origin not allowed", { status: 403, headers });
-        }
-
-        return hub.fetch(
-          new Request("https://feed-hub.internal/ws", {
-            headers: { Upgrade: "websocket" },
-          }),
-        );
-      }
-
-      if (path === "/api/secret-check") {
-        return json(
-          {
-            upstoxAnalyticsTokenPresent: Boolean(tokenFromEnv(env)),
-            clientKeyPresent: true,
-            allowedOriginSet: Boolean(env.ALLOWED_ORIGIN),
-          },
-          200,
-          headers,
-        );
-      }
-
-      if (path === "/api/status") {
-        return hub.fetch("https://feed-hub.internal/status");
-      }
-
-      if (path === "/api/test/authorize") {
-        const result = await upstoxAuthorize(env);
-        return json(
-          {
-            ok: result.ok,
-            kind: result.kind || null,
-            message: result.ok
-              ? "Upstox accepted the Analytics Token. The one-time WebSocket URL was received but not exposed."
-              : result.message,
-          },
-          result.ok ? 200 : 502,
-          headers,
-        );
-      }
-
-      if (path === "/api/test/connect" && request.method === "POST") {
-        return hub.fetch(
-          new Request("https://feed-hub.internal/connect", {
-            method: "POST",
-          }),
-        );
-      }
-
-      if (path === "/api/test/reconnect" && request.method === "POST") {
-        return hub.fetch(
-          new Request("https://feed-hub.internal/reconnect", {
-            method: "POST",
-          }),
-        );
-      }
-
-      if (path === "/api/test/decode") {
-        const results = selfTest(fixtures);
-        return json(
-          {
-            pass: results.every((item) => item.pass),
-            results,
-          },
-          200,
-          headers,
-        );
-      }
-try {
-
-      return json({ error: "not found" }, 404, headers);
-    } catch (error) {
-      return json(
-        { error: `internal error: ${errMsg(error)}` },
-        500,
-        headers,
-      );
-    }
+      if (p === '/api/secret-check') return json({ upstoxAnalyticsTokenPresent: Boolean(String(env.AI_BOAT_UPSTOX_ANALYTICS_TOKEN || '').trim()), clientKeyPresent: true, allowedOriginSet: Boolean(env.ALLOWED_ORIGIN) }, 200, h);
+      if (p === '/api/status') return hub.fetch('https://hub/status');
+      if (p === '/api/test/authorize') { const a = await upstoxAuthorize(env); return json({ ok: a.ok, kind: a.kind || null, message: a.ok ? 'Upstox accepted the Analytics Token (authorized URL received; not shown because it is single-use)' : a.message }, a.ok ? 200 : 502, h); }
+      if (p === '/api/test/connect' && req.method === 'POST') return hub.fetch(new Request('https://hub/connect', { method: 'POST' }));
+      if (p === '/api/test/reconnect' && req.method === 'POST') return hub.fetch(new Request('https://hub/reconnect', { method: 'POST' }));
+      if (p === '/api/test/decode') { const r = selfTest(fixtures); return json({ pass: r.every(x => x.pass), results: r }, 200, h); }
+      return json({ error: 'not found' }, 404, h);
+    } catch (e) { return json({ error: 'internal error: ' + errMsg(e) }, 500, h); }
   },
 };
 
 export class FeedHub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.ctx = ctx;
-    this.env = env;
-
-    this.upstream = null;
-    this.state = "DISCONNECTED";
-    this.lastError = null;
-    this.attempt = 0;
-    this.nextRetryAt = 0;
-    this.lastMessageAt = 0;
-    this.idleSince = 0;
-
-    this.connecting = null;
-    this.upstreamKeys = new Map();
-    this.segments = {};
-    this.intentionalClose = new WeakSet();
-
-    this.stats = {
-      frames: 0,
-      ticks: 0,
-      dropped: 0,
-      decodeErrors: 0,
-      consecutiveDecodeErrors: 0,
-    };
+    this.up = null; this.state = 'DISCONNECTED'; this.err = null; this.attempt = 0; this.nextAt = 0; this.lastMsg = 0; this.idleSince = 0;
+    this.connecting = null; this.upKeys = new Map(); this.segments = {}; this.closing = new WeakSet();
+    this.stats = { frames: 0, ticks: 0, dropped: 0, decodeErrors: 0, consecutive: 0 };
   }
-
   status() {
     const now = Date.now();
-    return {
-      state: this.state,
-      live: this.state === "LIVE",
-      clients: this.ctx.getWebSockets().length,
-      upstreamKeys: this.upstreamKeys.size,
-      segments: this.segments,
-      lastMessageAgeMs: this.lastMessageAt
-        ? now - this.lastMessageAt
-        : null,
-      reconnectAttempts: this.attempt,
-      nextRetryInMs:
-        this.nextRetryAt > now ? this.nextRetryAt - now : 0,
-      lastError: this.lastError,
-      stats: this.stats,
-      note:
-        "LIVE means a real Upstox frame was decoded recently. It does not mean the market is open; check market segment status.",
-    };
+    return { state: this.state, live: this.state === 'LIVE', clients: this.ctx.getWebSockets().length, upstreamKeys: this.upKeys.size, segments: this.segments, lastMessageAgeMs: this.lastMsg ? now - this.lastMsg : null, reconnectAttempts: this.attempt, nextRetryInMs: this.nextAt > now ? this.nextAt - now : 0, lastError: this.err, stats: this.stats, note: 'LIVE means a real Upstox frame was decoded recently. It does not mean the market is open; see segments.' };
   }
+  setState(s) { if (this.state !== s) { this.state = s; this.broadcast({ type: 'status', status: this.status() }); } }
 
-  setState(nextState) {
-    if (this.state !== nextState) {
-      this.state = nextState;
-      this.broadcast({ type: "status", status: this.status() });
-    }
+  async fetch(req) {
+    const p = new URL(req.url).pathname;
+    if (p === '/ws') return this.acceptClient();
+    if (p === '/status') return json(this.status());
+    if (p === '/connect') { if (!this.up) { this.nextAt = 0; await this.connect(); } await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED' || s === 'DISCONNECTED', 12000); this.touchIdle(); return json(this.status()); }
+    if (p === '/reconnect') { const before = this.attempt; this.restart('manual reconnect test'); await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED', 15000); this.touchIdle(); return json({ reconnected: this.state === 'LIVE', attemptsBefore: before, status: this.status() }); }
+    return json({ error: 'not found' }, 404);
   }
-
-  async fetch(request) {
-    const path = new URL(request.url).pathname;
-
-    if (path === "/ws") return this.acceptClient();
-    if (path === "/status") return json(this.status());
-
-    if (path === "/connect") {
-      if (!this.upstream && !this.connecting) {
-        this.nextRetryAt = 0;
-        await this.connect();
-      }
-      await this.waitFor(
-        (state) =>
-          state === "LIVE" ||
-          state === "AUTH_FAILED" ||
-          state === "DISCONNECTED",
-        12000,
-      );
-      this.touchIdle();
-      return json(this.status());
-    }
-
-    if (path === "/reconnect") {
-      const attemptsBefore = this.attempt;
-      this.restart("manual reconnect test");
-      await this.waitFor(
-        (state) => state === "LIVE" || state === "AUTH_FAILED",
-        15000,
-      );
-      this.touchIdle();
-      return json({
-        reconnected: this.state === "LIVE",
-        attemptsBefore,
-        status: this.status(),
-      });
-    }
-
-    return json({ error: "not found" }, 404);
-  }
-
-  async waitFor(predicate, milliseconds) {
-    const end = Date.now() + milliseconds;
-    while (Date.now() < end) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      if (predicate(this.state) && this.state !== "CONNECTING") return;
-    }
-  }
-
-  touchIdle() {
-    if (!this.ctx.getWebSockets().length && !this.idleSince) {
-      this.idleSince = Date.now();
-    }
-    this.armAlarm();
-  }
+  async waitFor(pred, ms) { const end = Date.now() + ms; while (Date.now() < end) { await new Promise(r => setTimeout(r, 250)); if (pred(this.state) && this.state !== 'CONNECTING') return; } }
+  touchIdle() { if (!this.ctx.getWebSockets().length && !this.idleSince) this.idleSince = Date.now(); this.armAlarm(); }
 
   acceptClient() {
-    if (this.ctx.getWebSockets().length >= MAX_CLIENTS) {
-      return new Response("too many clients", { status: 503 });
-    }
-
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-
+    if (this.ctx.getWebSockets().length >= MAX_CLIENTS) return new Response('too many clients', { status: 503 });
+    const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ keys: {} });
-
     this.idleSince = 0;
-    this.ensureUpstream();
-    this.armAlarm();
-
-    try {
-      server.send(JSON.stringify({ type: "hello", status: this.status() }));
-    } catch {
-      // The client may have disconnected immediately.
-    }
-
+    this.ensureUpstream(); this.armAlarm();
+    server.send(JSON.stringify({ type: 'hello', status: this.status() }));
     return new Response(null, { status: 101, webSocket: client });
-          }    }
+  }
+  async webSocketMessage(ws, msg) {
+    this.ensureUpstream(); this.armAlarm();
+    let m; try { if (typeof msg !== 'string' || msg.length > 20000) throw 0; m = JSON.parse(msg); } catch (e) { return this.reply(ws, { type: 'error', error: 'send small JSON text messages' }); }
+    if (m.op === 'ping') return this.reply(ws, { type: 'pong', ts: Date.now() });
+    if (m.op === 'status') return this.reply(ws, { type: 'status', status: this.status() });
+    if (m.op === 'subscribe' || m.op === 'unsubscribe') return this.changeSubs(ws, m);
+    this.reply(ws, { type: 'error', error: 'unknown op' });
+  }
+  async webSocketClose(ws, code) { try { ws.close(code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code) ? code : 1000); } catch (e) { /* already closed */ } this.syncUpstream(); this.touchIdle(); }
+  async webSocketError(ws) { try { ws.close(1011, 'error'); } catch (e) { /* ignore */ } this.syncUpstream(); this.touchIdle(); }
+  reply(ws, o) { try { ws.send(JSON.stringify(o)); } catch (e) { /* closed */ } }
 
-    const sendBatches = (method, mode, keys) => {
-      for (let index = 0; index < keys.length; index += 100) {
-        const batch = keys.slice(index, index + 100);
-        const payload = {
-          guid: crypto.randomUUID().replaceAll("-", "").slice(0, 20),
-          method,
-          data: mode
-            ? { mode, instrumentKeys: batch }
-            : { instrumentKeys: batch },
-        };
-
-        if (this.sendUpstream(payload)) {
-          for (const key of batch) {
-            if (method === "unsub") this.upstreamKeys.delete(key);
-            else this.upstreamKeys.set(key, mode);
-          }
-        }
+  clientKeys() { return this.ctx.getWebSockets().map(w => [w, (w.deserializeAttachment() || {}).keys || {}]); }
+  desired(skip) {
+    const d = new Map();
+    for (const [w, ks] of this.clientKeys()) { if (w === skip) continue; for (const [k, mode] of Object.entries(ks)) if (!d.has(k) || RANK[mode] > RANK[d.get(k)]) d.set(k, mode); }
+    return d;
+  }
+  changeSubs(ws, m) {
+    const keys = Array.isArray(m.instrumentKeys) ? m.instrumentKeys.slice(0, 500) : null;
+    if (!keys || !keys.length) return this.reply(ws, { type: 'error', error: 'instrumentKeys must be a non-empty array' });
+    const att = ws.deserializeAttachment() || { keys: {} }, cur = { ...att.keys }, accepted = [], rejected = [];
+    if (m.op === 'unsubscribe') { for (const k of keys) if (k in cur) { delete cur[k]; accepted.push(k); } }
+    else {
+      const mode = m.mode || 'ltpc';
+      if (!(mode in RANK) || (mode === 'full_d30' && this.env.UPSTOX_PLUS !== 'true')) return this.reply(ws, { type: 'error', error: 'mode must be ltpc, option_greeks or full (full_d30 needs Upstox Plus and UPSTOX_PLUS=true)' });
+      const others = this.desired(ws);
+      for (const k of keys) {
+        if (typeof k !== 'string' || !INSTRUMENT_KEY_RE.test(k)) { rejected.push({ key: String(k).slice(0, 60), reason: 'invalid instrument key' }); continue; }
+        const next = { ...cur, [k]: mode }, merged = new Map(others); for (const [kk, mm] of Object.entries(next)) if (!merged.has(kk) || RANK[mm] > RANK[merged.get(kk)]) merged.set(kk, mm);
+        const vals = [...merged.values()];
+        if (Object.keys(next).length > MAX_KEYS_PER_CLIENT) { rejected.push({ key: k, reason: 'per-client limit ' + MAX_KEYS_PER_CLIENT }); continue; }
+        if (merged.size > MAX_HUB_KEYS || vals.filter(v => RANK[v] >= 2).length > MAX_HUB_FULL || vals.filter(v => v === 'full_d30').length > MAX_D30) { rejected.push({ key: k, reason: 'subscription limit reached' }); continue; }
+        cur[k] = mode; accepted.push(k);
       }
-    };
-
-    if (remove.length) sendBatches("unsub", null, remove);
-    for (const [mode, keys] of Object.entries(add)) {
-      sendBatches("sub", mode, keys);
     }
-    for (const [mode, keys] of Object.entries(change)) {
-      sendBatches("change_mode", mode, keys);
-    }
+    att.keys = cur; ws.serializeAttachment(att);
+    this.syncUpstream();
+    this.reply(ws, { type: m.op === 'subscribe' ? 'subscribed' : 'unsubscribed', mode: m.mode || 'ltpc', accepted, rejected, total: Object.keys(cur).length });
+  }
+  send(o) { if (this.up) { try { this.up.send(new TextEncoder().encode(JSON.stringify(o))); return true; } catch (e) { this.err = 'send failed: ' + errMsg(e); } } return false; }
+  syncUpstream() {
+    if (!this.up) return;
+    const want = this.desired(), add = {}, chg = {}, rem = [];
+    for (const [k, mode] of want) { if (!this.upKeys.has(k)) (add[mode] = add[mode] || []).push(k); else if (this.upKeys.get(k) !== mode) (chg[mode] = chg[mode] || []).push(k); }
+    for (const k of this.upKeys.keys()) if (!want.has(k)) rem.push(k);
+    const batch = (method, mode, ks) => { for (let i = 0; i < ks.length; i += 100) { const part = ks.slice(i, i + 100); if (this.send({ guid: crypto.randomUUID().replace(/-/g, '').slice(0, 20), method, data: mode ? { mode, instrumentKeys: part } : { instrumentKeys: part } })) for (const k of part) { if (method === 'unsub') this.upKeys.delete(k); else this.upKeys.set(k, mode); } } };
+    if (rem.length) batch('unsub', null, rem);
+    for (const [mode, ks] of Object.entries(add)) batch('sub', mode, ks);
+    for (const [mode, ks] of Object.entries(chg)) batch('change_mode', mode, ks);
   }
 
-  ensureUpstream() {
-    if (
-      !this.upstream &&
-      !this.connecting &&
-      Date.now() >= this.nextRetryAt
-    ) {
-      this.connect();
-    }
-  }
-
-  connect() {
-    if (!this.connecting) {
-      this.connecting = this.doConnect().finally(() => {
-        this.connecting = null;
-        this.armAlarm();
-      });
-    }
-    return this.connecting;
-  }
-
+  ensureUpstream() { if (!this.up && !this.connecting && Date.now() >= this.nextAt) this.connect(); }
+  connect() { if (!this.connecting) this.connecting = this.doConnect().finally(() => { this.connecting = null; }); return this.connecting; }
   async doConnect() {
-    this.setState("CONNECTING");
-
-    const authorization = await upstoxAuthorize(this.env);
-    if (!authorization.ok) {
-      this.fail(authorization.kind, authorization.message);
-      return;
-    }
-
+    this.setState('CONNECTING');
+    const a = await upstoxAuthorize(this.env);
+    if (!a.ok) return this.fail(a.kind, a.message);
     try {
-      // Cloudflare Workers supports outbound WebSocket upgrade via fetch().
-      const response = await fetch(authorization.uri, {
-        headers: { Upgrade: "websocket" },
-      });
-
-      const socket = response.webSocket;
-      if (!socket) {
-        throw new Error(
-          `Upstox WebSocket upgrade failed (HTTP ${response.status})`,
-        );
-      }
-
-      socket.accept();
-      socket.binaryType = "arraybuffer";
-
-      this.upstream = socket;
-      this.upstreamKeys.clear();
-      this.lastMessageAt = 0;
-      this.stats.consecutiveDecodeErrors = 0;
-      this.lastError = null;
-
-      socket.addEventListener("message", (event) => {
-        this.onUpstreamMessage(event.data);
-      });
-
-      socket.addEventListener("close", (event) => {
-        if (this.upstream !== socket) return;
-
-        this.upstream = null;
-        this.upstreamKeys.clear();
-
-        const message = this.intentionalClose.has(socket)
-          ? null
-          : `Upstox socket closed (code ${event.code})`;
-
-        this.fail("net", message);
-      });
-
-      socket.addEventListener("error", () => {
-        this.lastError = "Upstox WebSocket socket error";
-      });
-
-      this.setState("CONNECTED");
+      const resp = await fetch(a.uri.replace(/^wss:/, 'https:'), { headers: { Upgrade: 'websocket' } });
+      const ws = resp.webSocket;
+      if (!ws) throw new Error('Upstox did not upgrade the connection (HTTP ' + resp.status + ')');
+      ws.binaryType = 'arraybuffer'; ws.accept();
+      this.up = ws; this.upKeys.clear(); this.lastMsg = 0; this.stats.consecutive = 0;
+      ws.addEventListener('message', ev => this.onUpstream(ev.data));
+      ws.addEventListener('close', ev => { if (this.up !== ws) return; this.up = null; this.upKeys.clear(); this.fail('net', this.closing.has(ws) ? null : 'upstream closed (code ' + ev.code + ')'); });
+      ws.addEventListener('error', () => { this.err = 'upstream socket error'; });
+      this.setState('CONNECTED'); this.err = null;
       this.syncUpstream();
-    } catch (error) {
-      this.fail("net", `upstream connect failed: ${errMsg(error)}`);
-    }
+    } catch (e) { this.fail('net', 'upstream connect failed: ' + errMsg(e)); }
   }
-
   fail(kind, message) {
-    if (message) this.lastError = message;
-
-    this.upstream = null;
-    this.setState(kind === "auth" ? "AUTH_FAILED" : "DISCONNECTED");
-
-    this.attempt += 1;
-    let delay = Math.min(300000, 2000 * 2 ** Math.min(this.attempt, 8));
-
-    if (kind === "auth" || kind === "config") {
-      delay = 600000;
-    } else if (kind === "rate") {
-      delay = Math.max(delay, 60000);
-    }
-
-    const jitter = 0.85 + Math.random() * 0.3;
-    this.nextRetryAt = Date.now() + delay * jitter;
+    if (message) this.err = message;
+    this.up = null;
+    this.setState(kind === 'auth' ? 'AUTH_FAILED' : 'DISCONNECTED');
+    this.attempt++;
+    let d = Math.min(300000, 2000 * 2 ** Math.min(this.attempt, 8));
+    if (kind === 'auth' || kind === 'config') d = 600000; else if (kind === 'rate') d = Math.max(d, 60000);
+    this.nextAt = Date.now() + d * (0.85 + Math.random() * 0.3);
     this.armAlarm();
   }
+  closeUp(reason) { const ws = this.up; this.up = null; this.upKeys.clear(); if (ws) { this.closing.add(ws); try { ws.close(1000, reason); } catch (e) { /* ignore */ } } }
+  restart(reason) { this.closeUp(reason); this.nextAt = 0; this.setState('DISCONNECTED'); this.connect(); }
 
-  closeUpstream(reason) {
-    const socket = this.upstream;
-    this.upstream = null;
-    this.upstreamKeys.clear();
-
-    if (socket) {
-      this.intentionalClose.add(socket);
-      try {
-        socket.close(1000, reason);
-      } catch {
-        // Ignore an already-closed socket.
-      }
+  onUpstream(data) {
+    if (typeof data === 'string') { this.err = 'unexpected text frame from upstream'; return; }
+    let resp;
+    try { resp = decodeFeedResponse(new Uint8Array(data)); }
+    catch (e) { this.stats.decodeErrors++; this.stats.consecutive++; this.err = 'decode error: ' + errMsg(e); if (this.stats.consecutive >= 10) this.restart('too many decode errors'); return; }
+    this.stats.consecutive = 0; this.stats.frames++; this.lastMsg = Date.now();
+    if (this.state !== 'LIVE') { this.attempt = 0; this.setState('LIVE'); }
+    const n = normalize(resp); this.stats.dropped += n.dropped;
+    if (n.type === 'market_info') { this.segments = n.segments; this.broadcast({ type: 'market_info', ts: n.ts, segments: n.segments, source: 'UPSTOX_V3' }); return; }
+    if (!n.count) return;
+    this.stats.ticks += n.count;
+    for (const [w, ks] of this.clientKeys()) {
+      const data = {}; let c = 0; for (const k of Object.keys(n.ticks)) if (k in ks) { data[k] = n.ticks[k]; c++; }
+      if (c) this.reply(w, { type: 'tick', source: 'UPSTOX_V3', ts: n.ts, receivedAt: Date.now(), data });
     }
   }
-
-  restart(reason) {
-    this.closeUpstream(reason);
-    this.nextRetryAt = 0;
-    this.setState("DISCONNECTED");
-    return this.connect();
-  }
-
-  onUpstreamMessage(data) {
-    if (typeof data === "string") {
-      this.lastError = "unexpected text frame from Upstox";
-      return;
-    }
-
-    let bytes;
-    if (data instanceof ArrayBuffer) {
-      bytes = new Uint8Array(data);
-    } else if (ArrayBuffer.isView(data)) {
-      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    } else {
-      this.stats.decodeErrors += 1;
-      this.stats.consecutiveDecodeErrors += 1;
-      this.lastError = "unsupported Upstox frame type";
-      return;
-    }
-
-    let decoded;
-    try {
-      decoded = decodeFeedResponse(bytes);
-    } catch (error) {
-      this.stats.decodeErrors += 1;
-      this.stats.consecutiveDecodeErrors += 1;
-      this.lastError = `decode error: ${errMsg(error)}`;
-
-      if (this.stats.consecutiveDecodeErrors >= 10) {
-        this.restart("too many consecutive Protobuf decode errors");
-      }
-      return;
-    }
-
-    this.stats.consecutiveDecodeErrors = 0;
-    this.stats.frames += 1;
-    this.lastMessageAt = Date.now();
-
-    if (this.state !== "LIVE") {
-      this.attempt = 0;
-      this.setState("LIVE");
-    }
-
-    const normalized = normalize(decoded);
-    this.stats.dropped += normalized.dropped;
-
-    if (normalized.type === "market_info") {
-      this.segments = normalized.segments;
-      this.broadcast({
-        type: "market_info",
-        ts: normalized.ts,
-        segments: normalized.segments,
-        source: "UPSTOX_V3",
-      });
-      return;
-    }
-
-    if (!normalized.count) return;
-
-    this.stats.ticks += normalized.count;
-
-    for (const [webSocket, keys] of this.clientKeys()) {
-      const clientData = {};
-      for (const key of Object.keys(normalized.ticks)) {
-        if (Object.hasOwn(keys, key)) {
-          clientData[key] = normalized.ticks[key];
-        }
-      }
-
-      if (Object.keys(clientData).length) {
-        this.reply(webSocket, {
-          type: "tick",
-          source: "UPSTOX_V3",
-          ts: normalized.ts,
-          receivedAt: Date.now(),
-          data: clientData,
-        });
-      }
-    }
-          }
-  broadcast(payload) {
-    const serialized = JSON.stringify(payload);
-    for (const webSocket of this.ctx.getWebSockets()) {
-      try {
-        webSocket.send(serialized);
-      } catch {
-        // Ignore clients that have already closed.
-      }
-    }
-  }
-
-  armAlarm() {
-    const hasClients = this.ctx.getWebSockets().length > 0;
-    if (
-      hasClients ||
-      this.upstream ||
-      this.connecting ||
-      this.nextRetryAt > Date.now()
-    ) {
-      this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {});
-    }
-  }
-
+  broadcast(o) { const s = JSON.stringify(o); for (const w of this.ctx.getWebSockets()) { try { w.send(s); } catch (e) { /* closed */ } } }
+  armAlarm() { if (this.ctx.getWebSockets().length || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
   async alarm() {
-    const now = Date.now();
-    const clients = this.ctx.getWebSockets().length;
-
-    if (!clients) {
-      if (!this.idleSince) this.idleSince = now;
-
-      if (now - this.idleSince > 60000) {
-        this.closeUpstream("no dashboard clients");
-        this.setState("DISCONNECTED");
-        this.attempt = 0;
-        this.nextRetryAt = 0;
-        return;
-      }
-    } else {
-      this.idleSince = 0;
-    }
-
-    if (
-      this.upstream &&
-      this.lastMessageAt &&
-      now - this.lastMessageAt > 180000
-    ) {
-      this.restart("no Upstox data received for 180 seconds");
-    } else if (
-      this.state === "LIVE" &&
-      this.lastMessageAt &&
-      now - this.lastMessageAt > 60000
-    ) {
-      this.setState("STALE");
-    } else if (
-      this.state === "STALE" &&
-      this.lastMessageAt &&
-      now - this.lastMessageAt <= 60000
-    ) {
-      this.setState("LIVE");
-    }
-
-    if (!this.upstream && clients && now >= this.nextRetryAt) {
-      this.connect();
-    }
-
-    if (clients) {
-      this.broadcast({ type: "status", status: this.status() });
-    }
-
+    const now = Date.now(), clients = this.ctx.getWebSockets().length;
+    if (!clients) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
+    if (this.up && this.lastMsg && now - this.lastMsg > 180000) this.restart('no data for 180s');
+    else if (this.state === 'LIVE' && now - this.lastMsg > 60000) this.setState('STALE');
+    else if (this.state === 'STALE' && now - this.lastMsg <= 60000) this.setState('LIVE');
+    if (!this.up && clients && now >= this.nextAt) this.connect();
+    if (clients) this.broadcast({ type: 'status', status: this.status() });
     this.armAlarm();
   }
 }
 
-const TEST_PAGE = `<!doctype html>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ai-boat tests</title>
-<style>
-body{font:15px system-ui;margin:12px;background:#0c1118;color:#e6edf5}
-button,input{font:inherit;padding:10px;margin:3px 0;width:100%;border-radius:8px;border:1px solid #333;background:#141b26;color:#e6edf5}
-pre{white-space:pre-wrap;font-size:12px;background:#141b26;padding:8px;border-radius:8px}
-</style>
-<h3>ai-boat Worker tests</h3>
-<input id="key" type="password" placeholder="App 
+const TEST_PAGE = `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>ai-boat tests</title>
+<style>body{font:15px system-ui;margin:12px;background:#0c1118;color:#e6edf5}button,input{font:inherit;padding:10px;margin:3px 0;width:100%;border-radius:8px;border:1px solid #333;background:#141b26;color:#e6edf5}
+.p{color:#22c58b}.f{color:#f0566b}pre{white-space:pre-wrap;font-size:12px;background:#141b26;padding:8px;border-radius:8px}</style>
+<h3>ai-boat Worker tests</h3><input id=k type=password placeholder="App key (CLIENT_KEY)"><div id=b></div><pre id=o>Enter the key, then tap a test. Nothing here shows secret values.</pre>
+<script>
+const $=s=>document.querySelector(s),out=$('#o'),log=(n,ok,d)=>{out.textContent=(ok?'PASS ':'FAIL ')+n+'\\n'+(d===undefined?'':typeof d=='string'?d:JSON.stringify(d,null,1))+'\\n\\n'+out.textContent};
+const H=()=>({'x-app-key':$('#k').value});
+const api=async(p,m='GET')=>{const r=await fetch(p,{method:m,headers:H()});return[r.status,await r.json().catch(()=>({}))]};
+const wsOpen=()=>new Promise((res,rej)=>{const w=new WebSocket((location.protocol=='https:'?'wss://':'ws://')+location.host+'/ws?key='+encodeURIComponent($('#k').value));const q=[],wait=[];w.onmessage=e=>{const m=JSON.parse(e.data);const i=wait.findIndex(x=>x.f(m));if(i>=0)wait.splice(i,1)[0].r(m);else q.push(m)};
+ w.next=(f,ms=20000)=>new Promise((r,j)=>{const i=q.findIndex(f);if(i>=0)return r(q.splice(i,1)[0]);const t=setTimeout(()=>j(new Error('timeout')),ms);wait.push({f,r:m=>{clearTimeout(t);r(m)}})});w.onopen=()=>res(w);w.onerror=()=>rej(new Error('websocket failed (wrong key or origin?)'))});
+const T={
+ '1 Health':async()=>{const[s,j]=await api('/health');return[s==200&&j.ok,j]},
+ '2 Secret present?':async()=>{const[s,j]=await api('/api/secret-check');return[s==200&&j.upstoxAnalyticsTokenPresent,j]},
+ '3 Upstox authorize':async()=>{const[s,j]=await api('/api/test/authorize');return[s==200&&j.ok,j]},
+ '4 Upstox WebSocket connect':async()=>{const[s,j]=await api('/api/test/connect','POST');return[j.state=='LIVE',j]},
+ '5 Dashboard WebSocket client':async()=>{const w=await wsOpen();await w.next(m=>m.type=='hello');w.send('{"op":"ping"}');const m=await w.next(m=>m.type=='pong',5000);w.close();return[true,m]},
+ '6 Subscribe / unsubscribe':async()=>{const w=await wsOpen();w.send(JSON.stringify({op:'subscribe',instrumentKeys:['NSE_INDEX|Nifty 50'],mode:'ltpc'}));const a=await w.next(m=>m.type=='subscribed',8000);let t=null;try{t=await w.next(m=>m.type=='tick',20000)}catch(e){}w.send(JSON.stringify({op:'unsubscribe',instrumentKeys:['NSE_INDEX|Nifty 50']}));const u=await w.next(m=>m.type=='unsubscribed',8000);w.close();return[a.accepted.length==1&&u.accepted.length==1&&!!t,{subscribed:a,firstTick:t,unsub:u}]},
+ '7 Protobuf decode':async()=>{const[s,j]=await api('/api/test/decode');return[j.pass,j.results]},
+ '8 Reconnect':async()=>{const[s,j]=await api('/api/test/reconnect','POST');return[j.reconnected,j]},
+ '9 Status':async()=>{const[s,j]=await api('/api/status');return[s==200,j]}};
+for(const n in T){const b=document.createElement('button');b.textContent=n;b.onclick=async()=>{try{const[ok,d]=await T[n]();log(n,ok,d)}catch(e){log(n,false,String(e.message))}};$('#b').append(b)}
+</script>`;

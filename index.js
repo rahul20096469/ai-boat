@@ -3,7 +3,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './proto.js';
 import fixtures from './fixtures.js';
-import { fetchHistory } from './history.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -57,7 +56,6 @@ export default {
       }
       if (p === '/api/secret-check') return json({ upstoxAnalyticsTokenPresent: Boolean(String(env.AI_BOAT_UPSTOX_ANALYTICS_TOKEN || '').trim()), clientKeyPresent: true, allowedOriginSet: Boolean(env.ALLOWED_ORIGIN) }, 200, h);
       if (p === '/api/status') return hub.fetch('https://hub/status');
-      if (p === '/api/history' && req.method === 'GET') { const r = await fetchHistory(env, { key: url.searchParams.get('ik'), tf: url.searchParams.get('tf'), days: url.searchParams.get('days') }); return json(r.body, r.status, h); } // read-only candles; instrument key is passed as ?ik= (?key= is the CLIENT_KEY)
       if (p === '/api/test/authorize') { const a = await upstoxAuthorize(env); return json({ ok: a.ok, kind: a.kind || null, message: a.ok ? 'Upstox accepted the Analytics Token (authorized URL received; not shown because it is single-use)' : a.message }, a.ok ? 200 : 502, h); }
       if (p === '/api/test/connect' && req.method === 'POST') return hub.fetch(new Request('https://hub/connect', { method: 'POST' }));
       if (p === '/api/test/reconnect' && req.method === 'POST') return hub.fetch(new Request('https://hub/reconnect', { method: 'POST' }));
@@ -233,4 +231,7 @@ const T={
  '5 Dashboard WebSocket client':async()=>{const w=await wsOpen();await w.next(m=>m.type=='hello');w.send('{"op":"ping"}');const m=await w.next(m=>m.type=='pong',5000);w.close();return[true,m]},
  '6 Subscribe / unsubscribe':async()=>{const w=await wsOpen();w.send(JSON.stringify({op:'subscribe',instrumentKeys:['NSE_INDEX|Nifty 50'],mode:'ltpc'}));const a=await w.next(m=>m.type=='subscribed',8000);let t=null;try{t=await w.next(m=>m.type=='tick',20000)}catch(e){}w.send(JSON.stringify({op:'unsubscribe',instrumentKeys:['NSE_INDEX|Nifty 50']}));const u=await w.next(m=>m.type=='unsubscribed',8000);w.close();return[a.accepted.length==1&&u.accepted.length==1&&!!t,{subscribed:a,firstTick:t,unsub:u}]},
  '7 Protobuf decode':async()=>{const[s,j]=await api('/api/test/decode');return[j.pass,j.results]},
- '8 Reconnect':async()=>{const[s,j]=await api('/api/test/reco
+ '8 Reconnect':async()=>{const[s,j]=await api('/api/test/reconnect','POST');return[j.reconnected,j]},
+ '9 Status':async()=>{const[s,j]=await api('/api/status');return[s==200,j]}};
+for(const n in T){const b=document.createElement('button');b.textContent=n;b.onclick=async()=>{try{const[ok,d]=await T[n]();log(n,ok,d)}catch(e){log(n,false,String(e.message))}};$('#b').append(b)}
+</script>`;

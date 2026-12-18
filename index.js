@@ -3,6 +3,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './proto.js';
 import fixtures from './fixtures.js';
+import { fetchHistory } from './history.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -38,6 +39,24 @@ export async function upstoxAuthorize(env) {
   return { ok: true, uri: u };
 }
 
+// GET /api/history - READ-ONLY candles. Runs only after CLIENT_KEY authentication (see the fetch handler below).
+// Instrument parameter is `instrument_key` (the query parameter `key` belongs to CLIENT_KEY and is never read as an instrument).
+// `ik` is accepted only as a backward-compatible alias for the AI-BOAT index.html that was already delivered.
+async function handleHistory(req, url, env, h) {
+  const hh = { ...h, 'cache-control': 'no-store' };
+  try {
+    if (req.method !== 'GET') return json({ ok: false, kind: 'method_not_allowed', error: 'method not allowed; use GET' }, 405, { ...hh, allow: 'GET, OPTIONS' });
+    const sp = url.searchParams, a = sp.getAll('instrument_key'), b = sp.getAll('ik');
+    if (a.length > 1 || b.length > 1) return json({ ok: false, kind: 'duplicate_parameter', error: 'send each query parameter only once' }, 400, hh);
+    if (a.length && b.length && a[0] !== b[0]) return json({ ok: false, kind: 'ambiguous_parameter', error: 'send instrument_key only (ik is a deprecated alias)' }, 400, hh);
+    if (sp.getAll('tf').length > 1 || sp.getAll('days').length > 1) return json({ ok: false, kind: 'duplicate_parameter', error: 'send each query parameter only once' }, 400, hh);
+    const r = await fetchHistory(env, { instrument_key: a.length ? a[0] : b.length ? b[0] : null, tf: sp.get('tf'), days: sp.get('days') });
+    return json(r.body, r.status, { ...hh, ...(r.headers || {}) });
+  } catch (e) {
+    return json({ ok: false, kind: 'internal', error: 'internal error', retryable: false }, 500, hh);   // no exception text: it must never reach a client
+  }
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname, h = cors(req, env);
@@ -56,6 +75,7 @@ export default {
       }
       if (p === '/api/secret-check') return json({ upstoxAnalyticsTokenPresent: Boolean(String(env.AI_BOAT_UPSTOX_ANALYTICS_TOKEN || '').trim()), clientKeyPresent: true, allowedOriginSet: Boolean(env.ALLOWED_ORIGIN) }, 200, h);
       if (p === '/api/status') return hub.fetch('https://hub/status');
+      if (p === '/api/history') return handleHistory(req, url, env, h);
       if (p === '/api/test/authorize') { const a = await upstoxAuthorize(env); return json({ ok: a.ok, kind: a.kind || null, message: a.ok ? 'Upstox accepted the Analytics Token (authorized URL received; not shown because it is single-use)' : a.message }, a.ok ? 200 : 502, h); }
       if (p === '/api/test/connect' && req.method === 'POST') return hub.fetch(new Request('https://hub/connect', { method: 'POST' }));
       if (p === '/api/test/reconnect' && req.method === 'POST') return hub.fetch(new Request('https://hub/reconnect', { method: 'POST' }));

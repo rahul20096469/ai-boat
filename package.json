@@ -1,11 +1,12 @@
 {
-  "name": "ai-boat",
-  "version": "1.0.0",
+  "name": "ai-boat-worker",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "deploy": "wrangler deploy",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test test/*.test.js",
+    "check": "node --check index.js && node --check paper-hub.js && node --check history.js && node --check proto.js && node --check fixtures.js && node scripts/check-dashboard.mjs",
+    "deploy": "wrangler deploy"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

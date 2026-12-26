@@ -13,7 +13,7 @@ const json = (o, s = 200, h = {}) => new Response(JSON.stringify(o), { status: s
 
 function cors(req, env) {
   const o = req.headers.get('Origin');
-  return o && env.ALLOWED_ORIGIN && o === env.ALLOWED_ORIGIN ? { 'access-control-allow-origin': o, 'access-control-allow-headers': 'x-app-key,content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS', vary: 'Origin' } : {};
+  return o && env.ALLOWED_ORIGIN && o === env.ALLOWED_ORIGIN ? { 'access-control-allow-origin': o, 'access-control-allow-headers': 'x-app-key,content-type,authorization', 'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS', vary: 'Origin' } : {};
 }
 async function sameKey(a, b) {
   const e = new TextEncoder(), x = e.encode(String(a)), y = e.encode(String(b));
@@ -57,6 +57,96 @@ async function handleHistory(req, url, env, h) {
   }
 }
 
+
+// Google owner authentication + D1 Cloud Sync. Kept separate from the read-only Upstox feed auth.
+let GOOGLE_JWKS_CACHE = null, GOOGLE_JWKS_AT = 0;
+const CLOUD_KEYS = new Set(['paperbot_v1','paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','ab_recent','ab_custom_theme','paperbot_cal','paperbot_chat','paperbot_livecfg']);
+const b64u = s => { const x = String(s).replace(/-/g, '+').replace(/_/g, '/'); return atob(x + '='.repeat((4 - x.length % 4) % 4)); };
+async function googleKeys(force = false) {
+  if (!force && GOOGLE_JWKS_CACHE && Date.now() - GOOGLE_JWKS_AT < 300000) return GOOGLE_JWKS_CACHE;
+  const r = await fetch('https://www.googleapis.com/oauth2/v3/certs', { cf: { cacheTtl: 0 }, cache: 'no-store' });
+  if (!r.ok) throw new Error('Google signing keys unavailable');
+  const j = await r.json();
+  if (!Array.isArray(j.keys) || !j.keys.length) throw new Error('Google signing keys invalid');
+  GOOGLE_JWKS_CACHE = j.keys; GOOGLE_JWKS_AT = Date.now();
+  return GOOGLE_JWKS_CACHE;
+}
+async function verifyGoogle(req, env) {
+  const auth = req.headers.get('Authorization') || '', m = auth.match(/^Bearer\s+(.+)$/i);
+  if (!m || m[1].length > 12000) return { ok: false, status: 401, error: 'Google sign-in required' };
+  if (!env.GOOGLE_CLIENT_ID || !env.AI_BOAT_OWNER_EMAIL) return { ok: false, status: 503, error: 'Google Login is not configured on this Worker' };
+  try {
+    const parts = m[1].split('.');
+    if (parts.length !== 3 || parts.some(x => !x)) throw new Error('bad token');
+    const header = JSON.parse(b64u(parts[0])), claims = JSON.parse(b64u(parts[1]));
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) throw new Error('bad signing algorithm');
+    let keys = await googleKeys(false), jwk = keys.find(k => k.kid === header.kid);
+    if (!jwk) { keys = await googleKeys(true); jwk = keys.find(k => k.kid === header.kid); }
+    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig')) throw new Error('unknown signing key');
+    const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    const data = new TextEncoder().encode(parts[0] + '.' + parts[1]);
+    const sig = Uint8Array.from(b64u(parts[2]), c => c.charCodeAt(0));
+    if (!await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, data)) throw new Error('bad signature');
+    const now = Math.floor(Date.now() / 1000), email = String(claims.email || '').trim().toLowerCase();
+    const audOk = claims.aud === env.GOOGLE_CLIENT_ID || (Array.isArray(claims.aud) && claims.aud.includes(env.GOOGLE_CLIENT_ID));
+    if (!['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss) || !audOk ||
+        (claims.azp && claims.azp !== env.GOOGLE_CLIENT_ID) || (Array.isArray(claims.aud) && claims.azp !== env.GOOGLE_CLIENT_ID) ||
+        typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 255 ||
+        !Number.isFinite(claims.exp) || claims.exp <= now || !Number.isFinite(claims.iat) || claims.iat > now + 60 ||
+        (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now)) ||
+        claims.email_verified !== true || email !== String(env.AI_BOAT_OWNER_EMAIL).trim().toLowerCase()) throw new Error('account not authorized');
+    return { ok: true, sub: claims.sub, email };
+  } catch (e) {
+    return { ok: false, status: 401, error: 'Google account could not be verified or is not authorized' };
+  }
+}
+function cloudDb(env) {
+  if (!env.AI_BOAT_DB) throw new Error('D1 binding AI_BOAT_DB is missing');
+  return env.AI_BOAT_DB;
+}
+async function cloudRoute(req, env, p, h) {
+  const who = await verifyGoogle(req, env);
+  if (!who.ok) return json({ ok: false, error: who.error }, who.status, h);
+  if (p === '/api/auth/google' && req.method === 'POST') return json({ ok: true, email: who.email, provider: 'google' }, 200, h);
+  let db;
+  try { db = cloudDb(env); } catch (e) { return json({ ok: false, error: 'Cloud database is not configured' }, 503, h); }
+  try {
+    if (p === '/api/cloud/snapshot' && req.method === 'GET') {
+      const row = await db.prepare('SELECT payload_json, version, updated_at FROM cloud_state WHERE google_sub=?').bind(who.sub).first();
+      if (!row) return json({ ok: true, exists: false, version: 0, snapshot: null }, 200, h);
+      let snapshot;
+      try { snapshot = JSON.parse(row.payload_json); } catch (e) { return json({ ok: false, error: 'Stored cloud data is unreadable' }, 500, h); }
+      return json({ ok: true, exists: true, version: row.version, updated_at: row.updated_at, snapshot }, 200, h);
+    }
+    if (p === '/api/cloud/snapshot' && req.method === 'PUT') {
+      const len = Number(req.headers.get('content-length') || 0);
+      if (len > 750000) return json({ ok: false, error: 'Request is too large' }, 413, h);
+      let body;
+      try { const raw = await req.text(); if (new TextEncoder().encode(raw).byteLength > 750000) return json({ ok: false, error: 'Request is too large' }, 413, h); body = JSON.parse(raw); }
+      catch (e) { return json({ ok: false, error: 'Invalid JSON' }, 400, h); }
+      const snap = body && body.snapshot, expected = Number(body && body.version);
+      if (!snap || typeof snap !== 'object' || Array.isArray(snap) || !Number.isInteger(expected) || expected < 0) return json({ ok: false, error: 'Invalid snapshot or version' }, 400, h);
+      const clean = Object.create(null);
+      for (const [k, v] of Object.entries(snap)) if (CLOUD_KEYS.has(k)) clean[k] = v;
+      // API definitions may contain credentials. Never persist them in cloud snapshots.
+      if (clean.paperbot_v1 && typeof clean.paperbot_v1 === 'object' && !Array.isArray(clean.paperbot_v1)) clean.paperbot_v1 = { ...clean.paperbot_v1, apis: [] };
+      const payload = JSON.stringify(clean);
+      if (new TextEncoder().encode(payload).byteLength > 700000) return json({ ok: false, error: 'Snapshot is too large (700 KB limit)' }, 413, h);
+      const now = new Date().toISOString();
+      const result = await db.prepare('INSERT INTO cloud_state (google_sub, owner_email, payload_json, version, updated_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT(google_sub) DO UPDATE SET owner_email=excluded.owner_email, payload_json=excluded.payload_json, version=cloud_state.version+1, updated_at=excluded.updated_at WHERE cloud_state.version=?').bind(who.sub, who.email, payload, now, expected).run();
+      if (!result.meta || result.meta.changes !== 1) return json({ ok: false, conflict: true, error: 'Cloud data changed on another device. Sync paused to avoid overwriting it.' }, 409, h);
+      return json({ ok: true, version: expected + 1, updated_at: now }, 200, h);
+    }
+    if (p === '/api/cloud/clear' && req.method === 'DELETE') {
+      await db.prepare('DELETE FROM cloud_state WHERE google_sub=?').bind(who.sub).run();
+      return json({ ok: true, cleared: true }, 200, h);
+    }
+    return json({ ok: false, error: 'Method not allowed' }, 405, { ...h, allow: 'GET, PUT, DELETE, POST, OPTIONS' });
+  } catch (e) {
+    return json({ ok: false, error: 'Cloud operation failed' }, 500, h);
+  }
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname, h = cors(req, env);
@@ -64,6 +154,7 @@ export default {
       if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: h });
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
+      if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
       if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
       if (!await authorized(req, url, env)) return json({ error: 'unauthorized' }, 401, h);
       const hub = env.FEED_HUB.getByName('main');
@@ -81,7 +172,7 @@ export default {
       if (p === '/api/test/reconnect' && req.method === 'POST') return hub.fetch(new Request('https://hub/reconnect', { method: 'POST' }));
       if (p === '/api/test/decode') { const r = selfTest(fixtures); return json({ pass: r.every(x => x.pass), results: r }, 200, h); }
       return json({ error: 'not found' }, 404, h);
-    } catch (e) { return json({ error: 'internal error: ' + errMsg(e) }, 500, h); }
+    } catch (e) { return json({ error: 'internal error' }, 500, h); }
   },
 };
 

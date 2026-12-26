@@ -4,12 +4,21 @@
   "main": "index.js",
   "compatibility_date": "2026-04-07",
   "durable_objects": {
-    "bindings": [{ "name": "FEED_HUB", "class_name": "FeedHub" }]
+    "bindings": [{ "name": "FEED_HUB", "class_name": "FeedHub" }, { "name": "PAPER_HUB", "class_name": "PaperHub" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FeedHub"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FeedHub"] },
+    { "tag": "v2", "new_sqlite_classes": ["PaperHub"] }],
+  "d1_databases": [
+    {
+      "binding": "AI_BOAT_DB",
+      "database_name": "ai-boat-cloud-sync",
+      "database_id": "da765053-b6b5-4864-b8a7-dace486e741e"
+    }
+  ],
   "vars": {
-      "ALLOWED_ORIGIN": "https://rahul20096469.github.io",
-    "UPSTOX_PLUS": "false"
+    "ALLOWED_ORIGIN": "https://rahul20096469.github.io",
+    "UPSTOX_PLUS": "false",
+    "GOOGLE_CLIENT_ID": "669898235183-6n5k7jn61chbk8f7voem3absakvitehi.apps.googleusercontent.com"
   },
   "observability": { "enabled": true }
 }

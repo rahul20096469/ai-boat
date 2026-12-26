@@ -4,6 +4,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './proto.js';
 import fixtures from './fixtures.js';
 import { fetchHistory } from './history.js';
+import { PaperHub } from './paper-hub.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -60,7 +61,7 @@ async function handleHistory(req, url, env, h) {
 
 // Google owner authentication + D1 Cloud Sync. Kept separate from the read-only Upstox feed auth.
 let GOOGLE_JWKS_CACHE = null, GOOGLE_JWKS_AT = 0;
-const CLOUD_KEYS = new Set(['paperbot_v1','paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','ab_recent','ab_custom_theme','paperbot_cal','paperbot_chat','paperbot_livecfg']);
+const CLOUD_KEYS = new Set(['paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','ab_recent','ab_custom_theme','paperbot_cal','paperbot_livecfg']);
 const b64u = s => { const x = String(s).replace(/-/g, '+').replace(/_/g, '/'); return atob(x + '='.repeat((4 - x.length % 4) % 4)); };
 async function googleKeys(force = false) {
   if (!force && GOOGLE_JWKS_CACHE && Date.now() - GOOGLE_JWKS_AT < 300000) return GOOGLE_JWKS_CACHE;
@@ -155,6 +156,17 @@ export default {
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
+      if (p.startsWith('/api/paper/')) {
+        const paper = env.PAPER_HUB.getByName('owner:shared');
+        if (p === '/api/paper/ws') { if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket',{status:426}); const origin=req.headers.get('Origin');if(origin&&origin!==env.ALLOWED_ORIGIN)return new Response('origin not allowed',{status:403});const ticket=new URL(req.url).searchParams.get('ticket')||''; return paper.fetch(new Request('https://paper/ws?ticket='+encodeURIComponent(ticket),{headers:{Upgrade:'websocket'}})); }
+        const who = await verifyGoogle(req, env);
+        if (!who.ok) return json({ ok:false, error:who.error }, who.status, h);
+        if (p === '/api/paper/ws-ticket' && req.method === 'POST') { const ticket=Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,'0')).join(''); await paper.fetch(new Request('https://paper/ticket',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({ticket})})); return json({ok:true,ticket},200,h); }
+        const target = p === '/api/paper/state' ? '/state' : p === '/api/paper/command' ? '/command' : p === '/api/paper/chat' ? '/chat' : null;
+        if (!target) return json({ok:false,error:'not found'},404,h);
+        const response=await paper.fetch(new Request('https://paper'+target,{method:req.method,headers:{'content-type':req.headers.get('content-type')||'application/json'},body:['POST','PUT','PATCH'].includes(req.method)?await req.text():undefined}));
+        const headers=new Headers(response.headers);for(const [k,v] of Object.entries(h))headers.set(k,v);return new Response(response.body,{status:response.status,statusText:response.statusText,headers});
+      }
       if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
       if (!await authorized(req, url, env)) return json({ error: 'unauthorized' }, 401, h);
       const hub = env.FEED_HUB.getByName('main');
@@ -176,11 +188,13 @@ export default {
   },
 };
 
+export { PaperHub };
+
 export class FeedHub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.up = null; this.state = 'DISCONNECTED'; this.err = null; this.attempt = 0; this.nextAt = 0; this.lastMsg = 0; this.idleSince = 0;
-    this.connecting = null; this.upKeys = new Map(); this.segments = {}; this.closing = new WeakSet();
+    this.connecting = null; this.upKeys = new Map(); this.paperKeys = new Set(); this.init = typeof ctx.blockConcurrencyWhile === 'function' ? ctx.blockConcurrencyWhile(async()=>{ this.paperKeys = new Set(ctx.storage.get ? await ctx.storage.get('paperKeys') || [] : []); }) : Promise.resolve().then(()=>{ this.paperKeys = new Set(); }); this.segments = {}; this.closing = new WeakSet();
     this.stats = { frames: 0, ticks: 0, dropped: 0, decodeErrors: 0, consecutive: 0 };
   }
   status() {
@@ -190,9 +204,11 @@ export class FeedHub extends DurableObject {
   setState(s) { if (this.state !== s) { this.state = s; this.broadcast({ type: 'status', status: this.status() }); } }
 
   async fetch(req) {
+    await this.init;
     const p = new URL(req.url).pathname;
     if (p === '/ws') return this.acceptClient();
     if (p === '/status') return json(this.status());
+    if (p === '/paper-keys' && req.method === 'POST') { let b={}; try{b=await req.json()}catch{} this.paperKeys=new Set(Array.isArray(b.keys)?b.keys.filter(k=>INSTRUMENT_KEY_RE.test(k)).slice(0,100):[]); if(this.ctx.storage.put)await this.ctx.storage.put('paperKeys',[...this.paperKeys]); this.syncUpstream(); if(this.paperKeys.size)this.ensureUpstream(); return json({ok:true,keys:this.paperKeys.size}); }
     if (p === '/connect') { if (!this.up) { this.nextAt = 0; await this.connect(); } await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED' || s === 'DISCONNECTED', 12000); this.touchIdle(); return json(this.status()); }
     if (p === '/reconnect') { const before = this.attempt; this.restart('manual reconnect test'); await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED', 15000); this.touchIdle(); return json({ reconnected: this.state === 'LIVE', attemptsBefore: before, status: this.status() }); }
     return json({ error: 'not found' }, 404);
@@ -225,6 +241,7 @@ export class FeedHub extends DurableObject {
   clientKeys() { return this.ctx.getWebSockets().map(w => [w, (w.deserializeAttachment() || {}).keys || {}]); }
   desired(skip) {
     const d = new Map();
+    for (const k of this.paperKeys) d.set(k,'full');
     for (const [w, ks] of this.clientKeys()) { if (w === skip) continue; for (const [k, mode] of Object.entries(ks)) if (!d.has(k) || RANK[mode] > RANK[d.get(k)]) d.set(k, mode); }
     return d;
   }
@@ -305,20 +322,21 @@ export class FeedHub extends DurableObject {
     if (n.type === 'market_info') { this.segments = n.segments; this.broadcast({ type: 'market_info', ts: n.ts, segments: n.segments, source: 'UPSTOX_V3' }); return; }
     if (!n.count) return;
     this.stats.ticks += n.count;
+    if (this.paperKeys.size) { const pd={}; for (const k of this.paperKeys) if (n.ticks[k]) pd[k]=n.ticks[k]; if (Object.keys(pd).length) { const ph=this.env.PAPER_HUB.getByName('owner:shared'); ph.fetch(new Request('https://paper/ticks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({data:pd})})).catch(()=>{}); } }
     for (const [w, ks] of this.clientKeys()) {
       const data = {}; let c = 0; for (const k of Object.keys(n.ticks)) if (k in ks) { data[k] = n.ticks[k]; c++; }
       if (c) this.reply(w, { type: 'tick', source: 'UPSTOX_V3', ts: n.ts, receivedAt: Date.now(), data });
     }
   }
   broadcast(o) { const s = JSON.stringify(o); for (const w of this.ctx.getWebSockets()) { try { w.send(s); } catch (e) { /* closed */ } } }
-  armAlarm() { if (this.ctx.getWebSockets().length || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
+  armAlarm() { if (this.ctx.getWebSockets().length || this.paperKeys.size || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
   async alarm() {
-    const now = Date.now(), clients = this.ctx.getWebSockets().length;
-    if (!clients) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
+    const now = Date.now(), clients = this.ctx.getWebSockets().length, active = clients || this.paperKeys.size;
+    if (!active) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients or paper positions'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
     if (this.up && this.lastMsg && now - this.lastMsg > 180000) this.restart('no data for 180s');
     else if (this.state === 'LIVE' && now - this.lastMsg > 60000) this.setState('STALE');
     else if (this.state === 'STALE' && now - this.lastMsg <= 60000) this.setState('LIVE');
-    if (!this.up && clients && now >= this.nextAt) this.connect();
+    if (!this.up && active && now >= this.nextAt) this.connect();
     if (clients) this.broadcast({ type: 'status', status: this.status() });
     this.armAlarm();
   }

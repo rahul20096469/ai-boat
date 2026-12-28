@@ -1,5 +1,6 @@
 // ai-boat: Upstox Market Data Feed V3 -> Cloudflare Durable Object -> dashboard WebSocket.
 // READ-ONLY market data. This Worker contains no order-placement code at all.
+import { PaperHub } from './paper-hub.js';
 import { DurableObject } from 'cloudflare:workers';
 import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './proto.js';
 import fixtures from './fixtures.js';
@@ -404,3 +405,4 @@ const T={
  '9 Status':async()=>{const[s,j]=await api('/api/status');return[s==200,j]}};
 for(const n in T){const b=document.createElement('button');b.textContent=n;b.onclick=async()=>{try{const[ok,d]=await T[n]();log(n,ok,d)}catch(e){log(n,false,String(e.message))}};$('#b').append(b)}
 </script>`;
+export { PaperHub };

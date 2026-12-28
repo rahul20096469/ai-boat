@@ -207,6 +207,54 @@ async function cloudRoute(req, env, p, h) {
 }
 
 
+// Encrypted, Google-account-bound storage for the Worker CLIENT_KEY.
+// The encryption key is a separate Cloudflare Secret; the plaintext is never written to D1.
+function b64(bytes) { let bin=''; for (const b of bytes) bin += String.fromCharCode(b); return btoa(bin); }
+function unb64(value) { return Uint8Array.from(atob(value), c => c.charCodeAt(0)); }
+async function clientKeyAes(env) {
+  const secret = String(env.AI_BOAT_CLIENT_KEY_ENCRYPTION_SECRET || '');
+  if (secret.length < 32) throw new Error('AI_BOAT_CLIENT_KEY_ENCRYPTION_SECRET must be set to at least 32 characters');
+  const raw = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
+  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+async function clientKeyRoute(req, env, h) {
+  const who = await verifyGoogle(req, env);
+  if (!who.ok) return json({ ok: false, error: who.error, code: who.code || 'AUTH_FAILED' }, who.status, h);
+  if (!env.AI_BOAT_DB) return json({ ok: false, error: 'D1 binding AI_BOAT_DB is missing' }, 503, h);
+  try {
+    if (req.method === 'GET') {
+      const row = await env.AI_BOAT_DB.prepare('SELECT iv_b64, cipher_b64 FROM client_key_vault WHERE google_sub=?').bind(who.sub).first();
+      if (!row) return json({ ok: true, saved: false }, 200, h);
+      const key = await clientKeyAes(env);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(row.iv_b64) }, key, unb64(row.cipher_b64));
+      const clientKey = new TextDecoder().decode(plain);
+      return json({ ok: true, saved: true, clientKey }, 200, h);
+    }
+    if (req.method === 'PUT') {
+      const raw = await req.text();
+      if (new TextEncoder().encode(raw).byteLength > 2048) return json({ ok: false, error: 'Request too large' }, 413, h);
+      let body; try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, error: 'Invalid JSON' }, 400, h); }
+      const clientKey = String(body && body.clientKey || '').trim();
+      if (clientKey.length < 16 || clientKey.length > 512) return json({ ok: false, error: 'CLIENT_KEY must be 16–512 characters' }, 400, h);
+      if (typeof env.CLIENT_KEY !== 'string' || !await sameKey(clientKey, env.CLIENT_KEY)) return json({ ok: false, error: 'Entered CLIENT_KEY does not match this Worker’s configured CLIENT_KEY secret' }, 400, h);
+      const key = await clientKeyAes(env), iv = crypto.getRandomValues(new Uint8Array(12));
+      const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(clientKey));
+      await env.AI_BOAT_DB.prepare('INSERT INTO client_key_vault (google_sub, iv_b64, cipher_b64, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(google_sub) DO UPDATE SET iv_b64=excluded.iv_b64, cipher_b64=excluded.cipher_b64, updated_at=excluded.updated_at')
+        .bind(who.sub, b64(iv), b64(new Uint8Array(cipher)), new Date().toISOString()).run();
+      return json({ ok: true, saved: true }, 200, h);
+    }
+    if (req.method === 'DELETE') {
+      await env.AI_BOAT_DB.prepare('DELETE FROM client_key_vault WHERE google_sub=?').bind(who.sub).run();
+      return json({ ok: true, deleted: true }, 200, h);
+    }
+    return json({ ok: false, error: 'Method not allowed' }, 405, { ...h, allow: 'GET, PUT, DELETE, OPTIONS' });
+  } catch (e) {
+    console.error('[AI-BOAT CLIENT KEY VAULT]', String(e && e.message || e).slice(0, 160));
+    return json({ ok: false, error: 'Encrypted CLIENT_KEY vault unavailable. Check D1 migration and encryption secret.' }, 503, h);
+  }
+}
+
+
 // Google-ID-token protected central Paper Engine routes.
 // These routes must run BEFORE the legacy CLIENT_KEY gate used by the read-only feed.
 async function paperRoute(req, env, url, h) {
@@ -260,6 +308,7 @@ export default {
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
+      if (p === '/api/user/client-key') return clientKeyRoute(req, env, h);
       if (p.startsWith('/api/paper/')) return paperRoute(req, env, url, h);
       if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
       if (!await authorized(req, url, env)) return json({ error: 'unauthorized' }, 401, h);

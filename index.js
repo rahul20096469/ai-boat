@@ -1,10 +1,10 @@
 // ai-boat: Upstox Market Data Feed V3 -> Cloudflare Durable Object -> dashboard WebSocket.
 // READ-ONLY market data. This Worker contains no order-placement code at all.
-import { PaperHub } from './paper-hub.js';
 import { DurableObject } from 'cloudflare:workers';
 import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './proto.js';
 import fixtures from './fixtures.js';
 import { fetchHistory } from './history.js';
+import { PaperHub } from './paper-hub.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -65,7 +65,7 @@ const CLOUD_KEYS = new Set(['paperbot_v1','paperbot_lv','paperbot_cs','paperbot_
 const b64u = s => { const x = String(s).replace(/-/g, '+').replace(/_/g, '/'); return atob(x + '='.repeat((4 - x.length % 4) % 4)); };
 async function googleKeys(force = false) {
   if (!force && GOOGLE_JWKS_CACHE && Date.now() - GOOGLE_JWKS_AT < 300000) return GOOGLE_JWKS_CACHE;
-  const r = await fetch('https://www.googleapis.com/oauth2/v3/certs', { cf: { cacheTtl: 0 }, cache: 'no-store' });
+  const r = await fetch('https://www.googleapis.com/oauth2/v3/certs', { cache: 'no-store' });
   if (!r.ok) throw new Error('Google signing keys unavailable');
   const j = await r.json();
   if (!Array.isArray(j.keys) || !j.keys.length) throw new Error('Google signing keys invalid');
@@ -234,6 +234,8 @@ export default {
     } catch (e) { return json({ error: 'internal error' }, 500, h); }
   },
 };
+
+export { PaperHub };
 
 export class FeedHub extends DurableObject {
   constructor(ctx, env) {
@@ -405,4 +407,3 @@ const T={
  '9 Status':async()=>{const[s,j]=await api('/api/status');return[s==200,j]}};
 for(const n in T){const b=document.createElement('button');b.textContent=n;b.onclick=async()=>{try{const[ok,d]=await T[n]();log(n,ok,d)}catch(e){log(n,false,String(e.message))}};$('#b').append(b)}
 </script>`;
-export { PaperHub };

@@ -4,7 +4,6 @@ import { DurableObject } from 'cloudflare:workers';
 import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './proto.js';
 import fixtures from './fixtures.js';
 import { fetchHistory } from './history.js';
-import { PaperHub } from './paper-hub.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -61,7 +60,7 @@ async function handleHistory(req, url, env, h) {
 
 // Google owner authentication + D1 Cloud Sync. Kept separate from the read-only Upstox feed auth.
 let GOOGLE_JWKS_CACHE = null, GOOGLE_JWKS_AT = 0;
-const CLOUD_KEYS = new Set(['paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','ab_recent','ab_custom_theme','paperbot_cal','paperbot_livecfg']);
+const CLOUD_KEYS = new Set(['paperbot_v1','paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','ab_recent','ab_custom_theme','paperbot_cal','paperbot_chat','paperbot_livecfg']);
 const b64u = s => { const x = String(s).replace(/-/g, '+').replace(/_/g, '/'); return atob(x + '='.repeat((4 - x.length % 4) % 4)); };
 async function googleKeys(force = false) {
   if (!force && GOOGLE_JWKS_CACHE && Date.now() - GOOGLE_JWKS_AT < 300000) return GOOGLE_JWKS_CACHE;
@@ -73,32 +72,90 @@ async function googleKeys(force = false) {
   return GOOGLE_JWKS_CACHE;
 }
 async function verifyGoogle(req, env) {
-  const auth = req.headers.get('Authorization') || '', m = auth.match(/^Bearer\s+(.+)$/i);
-  if (!m || m[1].length > 12000) return { ok: false, status: 401, error: 'Google sign-in required' };
-  if (!env.GOOGLE_CLIENT_ID || !env.AI_BOAT_OWNER_EMAIL) return { ok: false, status: 503, error: 'Google Login is not configured on this Worker' };
+  const auth = req.headers.get('Authorization') || '';
+  const m = auth.match(/^Bearer\s+(.+)$/i);
+  if (!m || m[1].length > 12000) return { ok: false, status: 401, error: 'Google sign-in required', code: 'MISSING_OR_OVERSIZE_TOKEN' };
+
+  const clientId = String(env.GOOGLE_CLIENT_ID || '').trim();
+  const ownerEmail = String(env.AI_BOAT_OWNER_EMAIL || '').trim().toLowerCase();
+  if (!clientId || !ownerEmail) {
+    console.error('[AI-BOAT AUTH] config_missing', { googleClientIdPresent: !!clientId, ownerEmailPresent: !!ownerEmail });
+    return { ok: false, status: 503, error: 'Google Login is not configured on this Worker', code: 'AUTH_CONFIG_MISSING' };
+  }
+
+  let stage = 'token_parse';
   try {
     const parts = m[1].split('.');
-    if (parts.length !== 3 || parts.some(x => !x)) throw new Error('bad token');
-    const header = JSON.parse(b64u(parts[0])), claims = JSON.parse(b64u(parts[1]));
-    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) throw new Error('bad signing algorithm');
-    let keys = await googleKeys(false), jwk = keys.find(k => k.kid === header.kid);
+    if (parts.length !== 3 || parts.some(x => !x)) throw Object.assign(new Error('JWT must have 3 non-empty parts'), { code: 'TOKEN_FORMAT_INVALID' });
+    const header = JSON.parse(b64u(parts[0]));
+    const claims = JSON.parse(b64u(parts[1]));
+
+    stage = 'header';
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid)
+      throw Object.assign(new Error('Unexpected JWT algorithm or missing key id'), { code: 'TOKEN_HEADER_INVALID' });
+
+    stage = 'google_jwks';
+    let keys = await googleKeys(false);
+    let jwk = keys.find(k => k.kid === header.kid);
     if (!jwk) { keys = await googleKeys(true); jwk = keys.find(k => k.kid === header.kid); }
-    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig')) throw new Error('unknown signing key');
+    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig'))
+      throw Object.assign(new Error('Matching Google RSA signing key not found'), { code: 'GOOGLE_SIGNING_KEY_NOT_FOUND' });
+
+    stage = 'signature';
     const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
     const data = new TextEncoder().encode(parts[0] + '.' + parts[1]);
     const sig = Uint8Array.from(b64u(parts[2]), c => c.charCodeAt(0));
-    if (!await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, data)) throw new Error('bad signature');
-    const now = Math.floor(Date.now() / 1000), email = String(claims.email || '').trim().toLowerCase();
-    const audOk = claims.aud === env.GOOGLE_CLIENT_ID || (Array.isArray(claims.aud) && claims.aud.includes(env.GOOGLE_CLIENT_ID));
-    if (!['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss) || !audOk ||
-        (claims.azp && claims.azp !== env.GOOGLE_CLIENT_ID) || (Array.isArray(claims.aud) && claims.azp !== env.GOOGLE_CLIENT_ID) ||
-        typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 255 ||
-        !Number.isFinite(claims.exp) || claims.exp <= now || !Number.isFinite(claims.iat) || claims.iat > now + 60 ||
-        (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now)) ||
-        claims.email_verified !== true || email !== String(env.AI_BOAT_OWNER_EMAIL).trim().toLowerCase()) throw new Error('account not authorized');
+    if (!await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, data))
+      throw Object.assign(new Error('Google JWT signature did not verify'), { code: 'SIGNATURE_INVALID' });
+
+    const now = Math.floor(Date.now() / 1000);
+    const email = String(claims.email || '').trim().toLowerCase();
+
+    stage = 'issuer';
+    if (!['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss))
+      throw Object.assign(new Error('Unexpected token issuer'), { code: 'ISSUER_MISMATCH' });
+
+    stage = 'audience';
+    const audOk = claims.aud === clientId || (Array.isArray(claims.aud) && claims.aud.includes(clientId));
+    if (!audOk) throw Object.assign(new Error('Token audience does not match GOOGLE_CLIENT_ID'), { code: 'AUDIENCE_MISMATCH' });
+    if (claims.azp && claims.azp !== clientId)
+      throw Object.assign(new Error('Authorized party does not match GOOGLE_CLIENT_ID'), { code: 'AUTHORIZED_PARTY_MISMATCH' });
+    if (Array.isArray(claims.aud) && claims.azp !== clientId)
+      throw Object.assign(new Error('Multiple audiences require matching azp'), { code: 'AUTHORIZED_PARTY_REQUIRED' });
+
+    stage = 'time_claims';
+    if (typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 255)
+      throw Object.assign(new Error('Missing or invalid subject'), { code: 'SUBJECT_INVALID' });
+    if (!Number.isFinite(claims.exp) || claims.exp <= now)
+      throw Object.assign(new Error('Token is expired or has invalid exp'), { code: 'TOKEN_EXPIRED_OR_BAD_EXP' });
+    if (!Number.isFinite(claims.iat) || claims.iat > now + 60)
+      throw Object.assign(new Error('Token has invalid or future iat'), { code: 'TOKEN_IAT_INVALID' });
+    if (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now))
+      throw Object.assign(new Error('Token is not yet valid'), { code: 'TOKEN_NOT_YET_VALID' });
+
+    stage = 'email_verification';
+    if (claims.email_verified !== true)
+      throw Object.assign(new Error('Google email_verified claim is not true'), { code: 'EMAIL_NOT_VERIFIED' });
+
+    stage = 'owner_allowlist';
+    if (!email || email !== ownerEmail) {
+      const masked = email ? email.replace(/^(.).+(@.*)$/, '$1***$2') : '(missing)';
+      console.error('[AI-BOAT AUTH] owner_allowlist_mismatch', { tokenEmail: masked, configuredOwnerPresent: !!ownerEmail });
+      throw Object.assign(new Error('Google account email is not in the owner allowlist'), { code: 'OWNER_EMAIL_MISMATCH' });
+    }
+
     return { ok: true, sub: claims.sub, email };
   } catch (e) {
-    return { ok: false, status: 401, error: 'Google account could not be verified or is not authorized' };
+    const code = (e && e.code) || 'TOKEN_VERIFICATION_INTERNAL_ERROR';
+    console.error('[AI-BOAT AUTH] verification_failed', {
+      stage, code, message: String((e && e.message) || e).slice(0, 180)
+    });
+    return {
+      ok: false,
+      status: code === 'TOKEN_VERIFICATION_INTERNAL_ERROR' ? 503 : 401,
+      error: 'Google account could not be verified or is not authorized',
+      code
+    };
   }
 }
 function cloudDb(env) {
@@ -107,7 +164,7 @@ function cloudDb(env) {
 }
 async function cloudRoute(req, env, p, h) {
   const who = await verifyGoogle(req, env);
-  if (!who.ok) return json({ ok: false, error: who.error }, who.status, h);
+  if (!who.ok) return json({ ok: false, error: who.error, code: who.code || 'AUTH_FAILED' }, who.status, h);
   if (p === '/api/auth/google' && req.method === 'POST') return json({ ok: true, email: who.email, provider: 'google' }, 200, h);
   let db;
   try { db = cloudDb(env); } catch (e) { return json({ ok: false, error: 'Cloud database is not configured' }, 503, h); }
@@ -156,17 +213,6 @@ export default {
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
-      if (p.startsWith('/api/paper/')) {
-        const paper = env.PAPER_HUB.getByName('owner:shared');
-        if (p === '/api/paper/ws') { if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket',{status:426}); const origin=req.headers.get('Origin');if(origin&&origin!==env.ALLOWED_ORIGIN)return new Response('origin not allowed',{status:403});const ticket=new URL(req.url).searchParams.get('ticket')||''; return paper.fetch(new Request('https://paper/ws?ticket='+encodeURIComponent(ticket),{headers:{Upgrade:'websocket'}})); }
-        const who = await verifyGoogle(req, env);
-        if (!who.ok) return json({ ok:false, error:who.error }, who.status, h);
-        if (p === '/api/paper/ws-ticket' && req.method === 'POST') { const ticket=Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,'0')).join(''); await paper.fetch(new Request('https://paper/ticket',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({ticket})})); return json({ok:true,ticket},200,h); }
-        const target = p === '/api/paper/state' ? '/state' : p === '/api/paper/command' ? '/command' : p === '/api/paper/chat' ? '/chat' : null;
-        if (!target) return json({ok:false,error:'not found'},404,h);
-        const response=await paper.fetch(new Request('https://paper'+target,{method:req.method,headers:{'content-type':req.headers.get('content-type')||'application/json'},body:['POST','PUT','PATCH'].includes(req.method)?await req.text():undefined}));
-        const headers=new Headers(response.headers);for(const [k,v] of Object.entries(h))headers.set(k,v);return new Response(response.body,{status:response.status,statusText:response.statusText,headers});
-      }
       if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
       if (!await authorized(req, url, env)) return json({ error: 'unauthorized' }, 401, h);
       const hub = env.FEED_HUB.getByName('main');
@@ -188,13 +234,11 @@ export default {
   },
 };
 
-export { PaperHub };
-
 export class FeedHub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.up = null; this.state = 'DISCONNECTED'; this.err = null; this.attempt = 0; this.nextAt = 0; this.lastMsg = 0; this.idleSince = 0;
-    this.connecting = null; this.upKeys = new Map(); this.paperKeys = new Set(); this.init = typeof ctx.blockConcurrencyWhile === 'function' ? ctx.blockConcurrencyWhile(async()=>{ this.paperKeys = new Set(ctx.storage.get ? await ctx.storage.get('paperKeys') || [] : []); }) : Promise.resolve().then(()=>{ this.paperKeys = new Set(); }); this.segments = {}; this.closing = new WeakSet();
+    this.connecting = null; this.upKeys = new Map(); this.segments = {}; this.closing = new WeakSet();
     this.stats = { frames: 0, ticks: 0, dropped: 0, decodeErrors: 0, consecutive: 0 };
   }
   status() {
@@ -204,11 +248,9 @@ export class FeedHub extends DurableObject {
   setState(s) { if (this.state !== s) { this.state = s; this.broadcast({ type: 'status', status: this.status() }); } }
 
   async fetch(req) {
-    await this.init;
     const p = new URL(req.url).pathname;
     if (p === '/ws') return this.acceptClient();
     if (p === '/status') return json(this.status());
-    if (p === '/paper-keys' && req.method === 'POST') { let b={}; try{b=await req.json()}catch{} this.paperKeys=new Set(Array.isArray(b.keys)?b.keys.filter(k=>INSTRUMENT_KEY_RE.test(k)).slice(0,100):[]); if(this.ctx.storage.put)await this.ctx.storage.put('paperKeys',[...this.paperKeys]); this.syncUpstream(); if(this.paperKeys.size)this.ensureUpstream(); return json({ok:true,keys:this.paperKeys.size}); }
     if (p === '/connect') { if (!this.up) { this.nextAt = 0; await this.connect(); } await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED' || s === 'DISCONNECTED', 12000); this.touchIdle(); return json(this.status()); }
     if (p === '/reconnect') { const before = this.attempt; this.restart('manual reconnect test'); await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED', 15000); this.touchIdle(); return json({ reconnected: this.state === 'LIVE', attemptsBefore: before, status: this.status() }); }
     return json({ error: 'not found' }, 404);
@@ -241,7 +283,6 @@ export class FeedHub extends DurableObject {
   clientKeys() { return this.ctx.getWebSockets().map(w => [w, (w.deserializeAttachment() || {}).keys || {}]); }
   desired(skip) {
     const d = new Map();
-    for (const k of this.paperKeys) d.set(k,'full');
     for (const [w, ks] of this.clientKeys()) { if (w === skip) continue; for (const [k, mode] of Object.entries(ks)) if (!d.has(k) || RANK[mode] > RANK[d.get(k)]) d.set(k, mode); }
     return d;
   }
@@ -322,21 +363,20 @@ export class FeedHub extends DurableObject {
     if (n.type === 'market_info') { this.segments = n.segments; this.broadcast({ type: 'market_info', ts: n.ts, segments: n.segments, source: 'UPSTOX_V3' }); return; }
     if (!n.count) return;
     this.stats.ticks += n.count;
-    if (this.paperKeys.size) { const pd={}; for (const k of this.paperKeys) if (n.ticks[k]) pd[k]=n.ticks[k]; if (Object.keys(pd).length) { const ph=this.env.PAPER_HUB.getByName('owner:shared'); ph.fetch(new Request('https://paper/ticks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({data:pd})})).catch(()=>{}); } }
     for (const [w, ks] of this.clientKeys()) {
       const data = {}; let c = 0; for (const k of Object.keys(n.ticks)) if (k in ks) { data[k] = n.ticks[k]; c++; }
       if (c) this.reply(w, { type: 'tick', source: 'UPSTOX_V3', ts: n.ts, receivedAt: Date.now(), data });
     }
   }
   broadcast(o) { const s = JSON.stringify(o); for (const w of this.ctx.getWebSockets()) { try { w.send(s); } catch (e) { /* closed */ } } }
-  armAlarm() { if (this.ctx.getWebSockets().length || this.paperKeys.size || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
+  armAlarm() { if (this.ctx.getWebSockets().length || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
   async alarm() {
-    const now = Date.now(), clients = this.ctx.getWebSockets().length, active = clients || this.paperKeys.size;
-    if (!active) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients or paper positions'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
+    const now = Date.now(), clients = this.ctx.getWebSockets().length;
+    if (!clients) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
     if (this.up && this.lastMsg && now - this.lastMsg > 180000) this.restart('no data for 180s');
     else if (this.state === 'LIVE' && now - this.lastMsg > 60000) this.setState('STALE');
     else if (this.state === 'STALE' && now - this.lastMsg <= 60000) this.setState('LIVE');
-    if (!this.up && active && now >= this.nextAt) this.connect();
+    if (!this.up && clients && now >= this.nextAt) this.connect();
     if (clients) this.broadcast({ type: 'status', status: this.status() });
     this.armAlarm();
   }

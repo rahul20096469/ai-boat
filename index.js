@@ -65,7 +65,7 @@ const CLOUD_KEYS = new Set(['paperbot_v1','paperbot_lv','paperbot_cs','paperbot_
 const b64u = s => { const x = String(s).replace(/-/g, '+').replace(/_/g, '/'); return atob(x + '='.repeat((4 - x.length % 4) % 4)); };
 async function googleKeys(force = false) {
   if (!force && GOOGLE_JWKS_CACHE && Date.now() - GOOGLE_JWKS_AT < 300000) return GOOGLE_JWKS_CACHE;
-  const r = await fetch('https://www.googleapis.com/oauth2/v3/certs', { cache: 'no-store' });
+  const r = await fetch('https://www.googleapis.com/oauth2/v3/certs');
   if (!r.ok) throw new Error('Google signing keys unavailable');
   const j = await r.json();
   if (!Array.isArray(j.keys) || !j.keys.length) throw new Error('Google signing keys invalid');
@@ -206,6 +206,52 @@ async function cloudRoute(req, env, p, h) {
   }
 }
 
+
+// Google-ID-token protected central Paper Engine routes.
+// These routes must run BEFORE the legacy CLIENT_KEY gate used by the read-only feed.
+async function paperRoute(req, env, url, h) {
+  const who = await verifyGoogle(req, env);
+  if (!who.ok) return json({ ok: false, error: who.error, code: who.code || 'AUTH_FAILED' }, who.status, h);
+  if (!env.PAPER_HUB) return json({ ok: false, error: 'PAPER_HUB Durable Object binding is missing' }, 503, h);
+  const stub = env.PAPER_HUB.getByName('owner-' + who.sub);
+  const p = url.pathname;
+
+  if (p === '/api/paper/ws') {
+    if (req.headers.get('Upgrade') !== 'websocket') return json({ ok: false, error: 'WebSocket upgrade required' }, 426, h);
+    const origin = req.headers.get('Origin');
+    if (origin && origin !== env.ALLOWED_ORIGIN) return json({ ok: false, error: 'origin not allowed' }, 403, h);
+    const ticket = url.searchParams.get('ticket') || '';
+    if (!/^[A-Za-z0-9_-]{32,100}$/.test(ticket)) return json({ ok: false, error: 'invalid or missing WebSocket ticket' }, 401, h);
+    return stub.fetch(new Request('https://paper/ws?ticket=' + encodeURIComponent(ticket), { headers: { Upgrade: 'websocket' } }));
+  }
+
+  if (p === '/api/paper/ws-ticket' && req.method === 'POST') {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    const ticket = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    const saved = await stub.fetch('https://paper/ticket', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket })
+    });
+    if (!saved.ok) return json({ ok: false, error: 'Could not create Paper WebSocket ticket' }, 503, h);
+    return json({ ok: true, ticket }, 200, h);
+  }
+
+  const allowed = new Set([
+    '/api/paper/state', '/api/paper/command', '/api/paper/chat'
+  ]);
+  if (!allowed.has(p)) return json({ ok: false, error: 'not found' }, 404, h);
+  if (p === '/api/paper/state' && req.method !== 'GET') return json({ ok: false, error: 'method not allowed' }, 405, h);
+  if (p === '/api/paper/command' && req.method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405, h);
+  if (p === '/api/paper/chat' && !['GET', 'POST', 'DELETE'].includes(req.method)) return json({ ok: false, error: 'method not allowed' }, 405, h);
+
+  const internalPath = p.slice('/api/paper'.length) || '/';
+  const upstreamReq = new Request('https://paper' + internalPath + url.search, req);
+  const upstream = await stub.fetch(upstreamReq);
+  const headers = new Headers(upstream.headers);
+  for (const [k, v] of Object.entries(h)) headers.set(k, v);
+  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers });
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname, h = cors(req, env);
@@ -214,6 +260,7 @@ export default {
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
+      if (p.startsWith('/api/paper/')) return paperRoute(req, env, url, h);
       if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
       if (!await authorized(req, url, env)) return json({ error: 'unauthorized' }, 401, h);
       const hub = env.FEED_HUB.getByName('main');

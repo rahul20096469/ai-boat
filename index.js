@@ -220,37 +220,70 @@ async function clientKeyAes(env) {
 async function clientKeyRoute(req, env, h) {
   const who = await verifyGoogle(req, env);
   if (!who.ok) return json({ ok: false, error: who.error, code: who.code || 'AUTH_FAILED' }, who.status, h);
-  if (!env.AI_BOAT_DB) return json({ ok: false, error: 'D1 binding AI_BOAT_DB is missing' }, 503, h);
+
+  // Give configuration failures their own stable codes instead of hiding every cause
+  // behind the same generic vault error.
+  if (!env.AI_BOAT_DB) {
+    return json({ ok: false, code: 'VAULT_D1_BINDING_MISSING', error: 'Cloudflare D1 binding AI_BOAT_DB is missing.' }, 503, h);
+  }
+  if (req.method !== 'GET' && !String(env.AI_BOAT_CLIENT_KEY_ENCRYPTION_SECRET || '').trim()) {
+    return json({ ok: false, code: 'VAULT_ENCRYPTION_SECRET_MISSING', error: 'Worker Secret AI_BOAT_CLIENT_KEY_ENCRYPTION_SECRET is missing.' }, 503, h);
+  }
+  if (req.method !== 'GET' && String(env.AI_BOAT_CLIENT_KEY_ENCRYPTION_SECRET || '').trim().length < 32) {
+    return json({ ok: false, code: 'VAULT_ENCRYPTION_SECRET_TOO_SHORT', error: 'Worker Secret AI_BOAT_CLIENT_KEY_ENCRYPTION_SECRET must contain at least 32 characters.' }, 503, h);
+  }
+
+  let operation = req.method === 'GET' ? 'load' : req.method === 'PUT' ? 'save' : req.method === 'DELETE' ? 'delete' : 'method';
   try {
+    // Self-heal the common missing-migration case. CREATE IF NOT EXISTS is safe
+    // when the migration has already been run and avoids a manual SQL step.
+    await env.AI_BOAT_DB.prepare(`CREATE TABLE IF NOT EXISTS client_key_vault (
+      google_sub TEXT PRIMARY KEY NOT NULL,
+      iv_b64 TEXT NOT NULL,
+      cipher_b64 TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`).run();
+
     if (req.method === 'GET') {
       const row = await env.AI_BOAT_DB.prepare('SELECT iv_b64, cipher_b64 FROM client_key_vault WHERE google_sub=?').bind(who.sub).first();
       if (!row) return json({ ok: true, saved: false }, 200, h);
-      const key = await clientKeyAes(env);
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(row.iv_b64) }, key, unb64(row.cipher_b64));
-      const clientKey = new TextDecoder().decode(plain);
-      return json({ ok: true, saved: true, clientKey }, 200, h);
+      let key;
+      try { key = await clientKeyAes(env); }
+      catch (e) { return json({ ok: false, code: 'VAULT_ENCRYPTION_SECRET_INVALID', error: 'Saved key exists, but the Worker encryption Secret is missing or too short.' }, 503, h); }
+      try {
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(row.iv_b64) }, key, unb64(row.cipher_b64));
+        const clientKey = new TextDecoder().decode(plain);
+        return json({ ok: true, saved: true, clientKey }, 200, h);
+      } catch (e) {
+        console.error('[AI-BOAT CLIENT KEY VAULT] decrypt_failed', String(e && e.message || e).slice(0, 160));
+        return json({ ok: false, code: 'VAULT_DECRYPT_FAILED', error: 'Saved key could not be decrypted. The encryption Secret may have changed; delete the old saved key and save it again.' }, 500, h);
+      }
     }
+
     if (req.method === 'PUT') {
       const raw = await req.text();
-      if (new TextEncoder().encode(raw).byteLength > 2048) return json({ ok: false, error: 'Request too large' }, 413, h);
-      let body; try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, error: 'Invalid JSON' }, 400, h); }
+      if (new TextEncoder().encode(raw).byteLength > 2048) return json({ ok: false, code: 'VAULT_REQUEST_TOO_LARGE', error: 'Request too large' }, 413, h);
+      let body; try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, code: 'VAULT_INVALID_JSON', error: 'Invalid JSON' }, 400, h); }
       const clientKey = String(body && body.clientKey || '').trim();
-      if (clientKey.length < 16 || clientKey.length > 512) return json({ ok: false, error: 'CLIENT_KEY must be 16–512 characters' }, 400, h);
-      if (typeof env.CLIENT_KEY !== 'string' || !await sameKey(clientKey, env.CLIENT_KEY)) return json({ ok: false, error: 'Entered CLIENT_KEY does not match this Worker’s configured CLIENT_KEY secret' }, 400, h);
+      if (clientKey.length < 16 || clientKey.length > 512) return json({ ok: false, code: 'VAULT_KEY_LENGTH_INVALID', error: 'CLIENT_KEY must be 16–512 characters' }, 400, h);
+      if (typeof env.CLIENT_KEY !== 'string' || !await sameKey(clientKey, env.CLIENT_KEY)) return json({ ok: false, code: 'VAULT_KEY_MISMATCH', error: 'Entered CLIENT_KEY does not match this Worker’s configured CLIENT_KEY secret' }, 400, h);
       const key = await clientKeyAes(env), iv = crypto.getRandomValues(new Uint8Array(12));
       const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(clientKey));
       await env.AI_BOAT_DB.prepare('INSERT INTO client_key_vault (google_sub, iv_b64, cipher_b64, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(google_sub) DO UPDATE SET iv_b64=excluded.iv_b64, cipher_b64=excluded.cipher_b64, updated_at=excluded.updated_at')
         .bind(who.sub, b64(iv), b64(new Uint8Array(cipher)), new Date().toISOString()).run();
       return json({ ok: true, saved: true }, 200, h);
     }
+
     if (req.method === 'DELETE') {
       await env.AI_BOAT_DB.prepare('DELETE FROM client_key_vault WHERE google_sub=?').bind(who.sub).run();
       return json({ ok: true, deleted: true }, 200, h);
     }
-    return json({ ok: false, error: 'Method not allowed' }, 405, { ...h, allow: 'GET, PUT, DELETE, OPTIONS' });
+    return json({ ok: false, code: 'VAULT_METHOD_NOT_ALLOWED', error: 'Method not allowed' }, 405, { ...h, allow: 'GET, PUT, DELETE, OPTIONS' });
   } catch (e) {
-    console.error('[AI-BOAT CLIENT KEY VAULT]', String(e && e.message || e).slice(0, 160));
-    return json({ ok: false, error: 'Encrypted CLIENT_KEY vault unavailable. Check D1 migration and encryption secret.' }, 503, h);
+    const msg = String(e && e.message || e).slice(0, 180);
+    const code = /no such table|does not exist/i.test(msg) ? 'VAULT_TABLE_MISSING' : /no such column|has no column/i.test(msg) ? 'VAULT_SCHEMA_MISMATCH' : operation === 'save' ? 'VAULT_SAVE_FAILED' : operation === 'load' ? 'VAULT_LOAD_FAILED' : 'VAULT_DELETE_FAILED';
+    console.error('[AI-BOAT CLIENT KEY VAULT]', { operation, code, message: msg });
+    return json({ ok: false, code, error: code === 'VAULT_TABLE_MISSING' ? 'CLIENT_KEY vault table is missing. Worker could not create it; check D1 permissions.' : code === 'VAULT_SCHEMA_MISMATCH' ? 'CLIENT_KEY vault table has an old or incorrect schema.' : 'CLIENT_KEY vault ' + operation + ' failed. Check the Worker log for the matching error code.' }, 503, h);
   }
 }
 

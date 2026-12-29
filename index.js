@@ -9,6 +9,7 @@ import { PaperHub } from './paper-hub.js';
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
 const MAX_CLIENTS = 5, MAX_KEYS_PER_CLIENT = 200, MAX_HUB_KEYS = 1000, MAX_HUB_FULL = 300, MAX_D30 = 50;
+const validPaperKey = k => typeof k === 'string' && INSTRUMENT_KEY_RE.test(k);
 const errMsg = e => String((e && e.message) || e).slice(0, 200);
 const json = (o, s = 200, h = {}) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...h } });
 
@@ -192,7 +193,20 @@ async function cloudRoute(req, env, p, h) {
       const payload = JSON.stringify(clean);
       if (new TextEncoder().encode(payload).byteLength > 700000) return json({ ok: false, error: 'Snapshot is too large (700 KB limit)' }, 413, h);
       const now = new Date().toISOString();
-      const result = await db.prepare('INSERT INTO cloud_state (google_sub, owner_email, payload_json, version, updated_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT(google_sub) DO UPDATE SET owner_email=excluded.owner_email, payload_json=json_patch(cloud_state.payload_json, excluded.payload_json), version=cloud_state.version+1, updated_at=excluded.updated_at').bind(who.sub, who.email, payload, now).run();
+      // Compare-and-swap: reject stale devices instead of silently allowing an
+      // older phone to overwrite newer settings. Replace the whole filtered
+      // snapshot so explicit removals (JSON null) are respected.
+      let result;
+      if (expected === 0) {
+        result = await db.prepare('INSERT INTO cloud_state (google_sub, owner_email, payload_json, version, updated_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT(google_sub) DO NOTHING').bind(who.sub, who.email, payload, now).run();
+      } else {
+        result = await db.prepare('UPDATE cloud_state SET owner_email=?, payload_json=?, version=version+1, updated_at=? WHERE google_sub=? AND version=?').bind(who.email, payload, now, who.sub, expected).run();
+      }
+      const changed = Number(result && result.meta && result.meta.changes) || 0;
+      if (!changed) {
+        const current = await db.prepare('SELECT version FROM cloud_state WHERE google_sub=?').bind(who.sub).first();
+        return json({ ok: false, conflict: true, version: Number(current && current.version) || 0, error: 'Cloud data was updated by another device. Fetch latest version and merge changed settings.' }, 409, h);
+      }
       const row = await db.prepare('SELECT version FROM cloud_state WHERE google_sub=?').bind(who.sub).first();
       return json({ ok: true, version: Number(row && row.version) || expected + 1, updated_at: now }, 200, h);
     }
@@ -303,7 +317,7 @@ async function paperRoute(req, env, url, h) {
     if (origin && origin !== env.ALLOWED_ORIGIN) return json({ ok: false, error: 'origin not allowed' }, 403, h);
     const ticket = url.searchParams.get('ticket') || '';
     if (!/^[A-Za-z0-9_-]{32,100}$/.test(ticket)) return json({ ok: false, error: 'invalid or missing WebSocket ticket' }, 401, h);
-    return stub.fetch(new Request('https://paper/ws?ticket=' + encodeURIComponent(ticket), { headers: { Upgrade: 'websocket' } }));
+    return stub.fetch(new Request('https://paper/ws?ticket=' + encodeURIComponent(ticket), { headers: { Upgrade: 'websocket', 'x-ai-boat-owner-sub': who.sub } }));
   }
 
   if (p === '/api/paper/ws-ticket' && req.method === 'POST') {
@@ -311,7 +325,7 @@ async function paperRoute(req, env, url, h) {
     crypto.getRandomValues(bytes);
     const ticket = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
     const saved = await stub.fetch('https://paper/ticket', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket })
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-ai-boat-owner-sub': who.sub }, body: JSON.stringify({ ticket })
     });
     if (!saved.ok) return json({ ok: false, error: 'Could not create Paper WebSocket ticket' }, 503, h);
     return json({ ok: true, ticket }, 200, h);
@@ -326,7 +340,10 @@ async function paperRoute(req, env, url, h) {
   if (p === '/api/paper/chat' && !['GET', 'POST', 'DELETE'].includes(req.method)) return json({ ok: false, error: 'method not allowed' }, 405, h);
 
   const internalPath = p.slice('/api/paper'.length) || '/';
-  const upstreamReq = new Request('https://paper' + internalPath + url.search, req);
+  const forwarded = new Request('https://paper' + internalPath + url.search, req);
+  const forwardedHeaders = new Headers(forwarded.headers);
+  forwardedHeaders.set('x-ai-boat-owner-sub', who.sub);
+  const upstreamReq = new Request(forwarded, { headers: forwardedHeaders });
   const upstream = await stub.fetch(upstreamReq);
   const headers = new Headers(upstream.headers);
   for (const [k, v] of Object.entries(h)) headers.set(k, v);
@@ -371,21 +388,49 @@ export class FeedHub extends DurableObject {
     super(ctx, env);
     this.up = null; this.state = 'DISCONNECTED'; this.err = null; this.attempt = 0; this.nextAt = 0; this.lastMsg = 0; this.idleSince = 0;
     this.connecting = null; this.upKeys = new Map(); this.segments = {}; this.closing = new WeakSet();
-    this.stats = { frames: 0, ticks: 0, dropped: 0, decodeErrors: 0, consecutive: 0 };
+    this.paperSubs = new Map();
+    this.ready = this.ctx.blockConcurrencyWhile(async () => {
+      const saved = await this.ctx.storage.get('paper_subscriptions');
+      if (Array.isArray(saved)) this.paperSubs = new Map(saved.filter(x => Array.isArray(x) && typeof x[0] === 'string' && Array.isArray(x[1])).map(([owner, keys]) => [owner, new Set(keys.filter(k => typeof k === 'string' && INSTRUMENT_KEY_RE.test(k)))]).filter(([, keys]) => keys.size));
+    });
+    this.stats = { frames: 0, ticks: 0, paperTickBatches: 0, dropped: 0, decodeErrors: 0, consecutive: 0 };
   }
   status() {
     const now = Date.now();
-    return { state: this.state, live: this.state === 'LIVE', clients: this.ctx.getWebSockets().length, upstreamKeys: this.upKeys.size, segments: this.segments, lastMessageAgeMs: this.lastMsg ? now - this.lastMsg : null, reconnectAttempts: this.attempt, nextRetryInMs: this.nextAt > now ? this.nextAt - now : 0, lastError: this.err, stats: this.stats, note: 'LIVE means a real Upstox frame was decoded recently. It does not mean the market is open; see segments.' };
+    return { state: this.state, live: this.state === 'LIVE', clients: this.ctx.getWebSockets().length, paperAccounts: this.paperSubs.size, paperKeys: [...this.paperSubs.values()].reduce((n, keys) => n + keys.size, 0), upstreamKeys: this.upKeys.size, segments: this.segments, lastMessageAgeMs: this.lastMsg ? now - this.lastMsg : null, reconnectAttempts: this.attempt, nextRetryInMs: this.nextAt > now ? this.nextAt - now : 0, lastError: this.err, stats: this.stats, note: 'LIVE means a real Upstox frame was decoded recently. It does not mean the market is open; see segments.' };
   }
   setState(s) { if (this.state !== s) { this.state = s; this.broadcast({ type: 'status', status: this.status() }); } }
 
   async fetch(req) {
+    await this.ready;
     const p = new URL(req.url).pathname;
+    if (p === '/paper-keys') return this.updatePaperKeys(req);
     if (p === '/ws') return this.acceptClient();
     if (p === '/status') return json(this.status());
     if (p === '/connect') { if (!this.up) { this.nextAt = 0; await this.connect(); } await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED' || s === 'DISCONNECTED', 12000); this.touchIdle(); return json(this.status()); }
     if (p === '/reconnect') { const before = this.attempt; this.restart('manual reconnect test'); await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED', 15000); this.touchIdle(); return json({ reconnected: this.state === 'LIVE', attemptsBefore: before, status: this.status() }); }
     return json({ error: 'not found' }, 404);
+  }
+  async updatePaperKeys(req) {
+    if (req.method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405, { allow: 'POST' });
+    let body; try { body = await req.json(); } catch (_) { return json({ ok: false, error: 'invalid JSON' }, 400); }
+    const owner = String(body && body.ownerSub || '');
+    const keys = body && body.keys;
+    if (!owner || owner.length > 255 || !Array.isArray(keys) || keys.length > MAX_KEYS_PER_CLIENT || keys.some(k => !validPaperKey(k)))
+      return json({ ok: false, error: 'invalid owner or paper instrument keys' }, 400);
+    const unique = [...new Set(keys)];
+    const previous = this.paperSubs.get(owner);
+    if (unique.length) this.paperSubs.set(owner, new Set(unique)); else this.paperSubs.delete(owner);
+    const desired = this.desired(), modes = [...desired.values()];
+    if (desired.size > MAX_HUB_KEYS || modes.filter(mode => RANK[mode] >= RANK.full).length > MAX_HUB_FULL) {
+      if (previous) this.paperSubs.set(owner, previous); else this.paperSubs.delete(owner);
+      return json({ ok: false, error: 'paper subscriptions exceed shared Upstox feed limits' }, 429);
+    }
+    await this.ctx.storage.put('paper_subscriptions', [...this.paperSubs.entries()].map(([sub, set]) => [sub, [...set]]));
+    this.syncUpstream();
+    if (this.paperSubs.size && !this.up && !this.connecting && Date.now() >= this.nextAt) this.ensureUpstream();
+    this.armAlarm();
+    return json({ ok: true, keys: unique.length, accounts: this.paperSubs.size, upstreamKeys: this.desired().size });
   }
   async waitFor(pred, ms) { const end = Date.now() + ms; while (Date.now() < end) { await new Promise(r => setTimeout(r, 250)); if (pred(this.state) && this.state !== 'CONNECTING') return; } }
   touchIdle() { if (!this.ctx.getWebSockets().length && !this.idleSince) this.idleSince = Date.now(); this.armAlarm(); }
@@ -416,6 +461,7 @@ export class FeedHub extends DurableObject {
   desired(skip) {
     const d = new Map();
     for (const [w, ks] of this.clientKeys()) { if (w === skip) continue; for (const [k, mode] of Object.entries(ks)) if (!d.has(k) || RANK[mode] > RANK[d.get(k)]) d.set(k, mode); }
+    for (const keys of this.paperSubs.values()) for (const k of keys) if (!d.has(k) || RANK.full > RANK[d.get(k)]) d.set(k, 'full');
     return d;
   }
   changeSubs(ws, m) {
@@ -499,16 +545,30 @@ export class FeedHub extends DurableObject {
       const data = {}; let c = 0; for (const k of Object.keys(n.ticks)) if (k in ks) { data[k] = n.ticks[k]; c++; }
       if (c) this.reply(w, { type: 'tick', source: 'UPSTOX_V3', ts: n.ts, receivedAt: Date.now(), data });
     }
+    // Server-side PaperHub receives the same validated Upstox ticks even when no
+    // dashboard WebSocket is open. Never forward unrequested instruments.
+    for (const [ownerSub, keys] of this.paperSubs) {
+      const data = {}; for (const k of Object.keys(n.ticks)) if (keys.has(k)) data[k] = n.ticks[k];
+      if (!Object.keys(data).length) continue;
+      const stub = this.env.PAPER_HUB.getByName('owner-' + ownerSub);
+      const work = stub.fetch(new Request('https://paper/ticks', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data, source: 'UPSTOX_V3', receivedAt: Date.now() })
+      })).then(r => { if (!r.ok) console.error('[AI-BOAT PAPER] tick_forward_failed', { status: r.status, keys: Object.keys(data).length }); else this.stats.paperTickBatches++; })
+        .catch(e => console.error('[AI-BOAT PAPER] tick_forward_error', { message: errMsg(e), keys: Object.keys(data).length }));
+      if (this.ctx.waitUntil) this.ctx.waitUntil(work); else work.catch(() => {});
+    }
   }
   broadcast(o) { const s = JSON.stringify(o); for (const w of this.ctx.getWebSockets()) { try { w.send(s); } catch (e) { /* closed */ } } }
-  armAlarm() { if (this.ctx.getWebSockets().length || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
+  armAlarm() { if (this.ctx.getWebSockets().length || this.paperSubs.size || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
   async alarm() {
-    const now = Date.now(), clients = this.ctx.getWebSockets().length;
-    if (!clients) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
+    await this.ready;
+    const now = Date.now(), clients = this.ctx.getWebSockets().length, paperActive = this.paperSubs.size > 0;
+    if (!clients && !paperActive) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients or paper positions'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
     if (this.up && this.lastMsg && now - this.lastMsg > 180000) this.restart('no data for 180s');
     else if (this.state === 'LIVE' && now - this.lastMsg > 60000) this.setState('STALE');
     else if (this.state === 'STALE' && now - this.lastMsg <= 60000) this.setState('LIVE');
-    if (!this.up && clients && now >= this.nextAt) this.connect();
+    if (!this.up && (clients || paperActive) && now >= this.nextAt) this.connect();
     if (clients) this.broadcast({ type: 'status', status: this.status() });
     this.armAlarm();
   }

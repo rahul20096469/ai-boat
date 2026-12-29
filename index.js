@@ -61,7 +61,7 @@ async function handleHistory(req, url, env, h) {
 
 // Google owner authentication + D1 Cloud Sync. Kept separate from the read-only Upstox feed auth.
 let GOOGLE_JWKS_CACHE = null, GOOGLE_JWKS_AT = 0;
-const CLOUD_KEYS = new Set(['paperbot_v1','paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','ab_recent','ab_custom_theme','paperbot_cal','paperbot_chat','paperbot_livecfg']);
+const CLOUD_KEYS = new Set(['aiBoatSharedPrefs','paperbot_v1','paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','paperbot_set','ab_recent','ab_custom_theme','paperbot_cal','paperbot_chat','paperbot_livecfg']);
 const b64u = s => { const x = String(s).replace(/-/g, '+').replace(/_/g, '/'); return atob(x + '='.repeat((4 - x.length % 4) % 4)); };
 async function googleKeys(force = false) {
   if (!force && GOOGLE_JWKS_CACHE && Date.now() - GOOGLE_JWKS_AT < 300000) return GOOGLE_JWKS_CACHE;
@@ -192,9 +192,9 @@ async function cloudRoute(req, env, p, h) {
       const payload = JSON.stringify(clean);
       if (new TextEncoder().encode(payload).byteLength > 700000) return json({ ok: false, error: 'Snapshot is too large (700 KB limit)' }, 413, h);
       const now = new Date().toISOString();
-      const result = await db.prepare('INSERT INTO cloud_state (google_sub, owner_email, payload_json, version, updated_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT(google_sub) DO UPDATE SET owner_email=excluded.owner_email, payload_json=excluded.payload_json, version=cloud_state.version+1, updated_at=excluded.updated_at WHERE cloud_state.version=?').bind(who.sub, who.email, payload, now, expected).run();
-      if (!result.meta || result.meta.changes !== 1) return json({ ok: false, conflict: true, error: 'Cloud data changed on another device. Sync paused to avoid overwriting it.' }, 409, h);
-      return json({ ok: true, version: expected + 1, updated_at: now }, 200, h);
+      const result = await db.prepare('INSERT INTO cloud_state (google_sub, owner_email, payload_json, version, updated_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT(google_sub) DO UPDATE SET owner_email=excluded.owner_email, payload_json=json_patch(cloud_state.payload_json, excluded.payload_json), version=cloud_state.version+1, updated_at=excluded.updated_at').bind(who.sub, who.email, payload, now).run();
+      const row = await db.prepare('SELECT version FROM cloud_state WHERE google_sub=?').bind(who.sub).first();
+      return json({ ok: true, version: Number(row && row.version) || expected + 1, updated_at: now }, 200, h);
     }
     if (p === '/api/cloud/clear' && req.method === 'DELETE') {
       await db.prepare('DELETE FROM cloud_state WHERE google_sub=?').bind(who.sub).run();
@@ -465,8 +465,8 @@ export class FeedHub extends DurableObject {
       ws.binaryType = 'arraybuffer'; ws.accept();
       this.up = ws; this.upKeys.clear(); this.lastMsg = 0; this.stats.consecutive = 0;
       ws.addEventListener('message', ev => this.onUpstream(ev.data));
-      ws.addEventListener('close', ev => { if (this.up !== ws) return; this.up = null; this.upKeys.clear(); this.fail('net', this.closing.has(ws) ? null : 'upstream closed (code ' + ev.code + ')'); });
-      ws.addEventListener('error', () => { this.err = 'upstream socket error'; });
+      ws.addEventListener('close', ev => { if (this.up !== ws) return; this.up = null; this.upKeys.clear(); const why=this.closing.has(ws)?null:('upstream closed · code '+ev.code+' · '+String(ev.reason||'no reason').slice(0,120)+(ev.wasClean?' · clean':' · unclean')); if(why)console.warn('[AI-BOAT FEED] upstream_close', {code:ev.code,reason:String(ev.reason||'').slice(0,120),wasClean:!!ev.wasClean,attempt:this.attempt,upstreamKeys:this.upKeys.size}); this.fail('net',why); });
+      ws.addEventListener('error', ev => { this.err = 'upstream socket error'; console.error('[AI-BOAT FEED] upstream_error', {state:this.state,attempt:this.attempt,upstreamKeys:this.upKeys.size,eventType:ev&&ev.type||'error'}); });
       this.setState('CONNECTED'); this.err = null;
       this.syncUpstream();
     } catch (e) { this.fail('net', 'upstream connect failed: ' + errMsg(e)); }

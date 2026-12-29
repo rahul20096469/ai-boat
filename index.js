@@ -5,6 +5,7 @@ import { decodeFeedResponse, normalize, selfTest, INSTRUMENT_KEY_RE } from './pr
 import fixtures from './fixtures.js';
 import { fetchHistory } from './history.js';
 import { PaperHub } from './paper-hub.js';
+import { evaluateAnalyzer } from './analyzer.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -350,6 +351,35 @@ async function paperRoute(req, env, url, h) {
   return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers });
 }
 
+async function analyzerRoute(req, env, url, h) {
+  if (req.method !== 'GET') return json({ok:false,error:'method not allowed'},405,{...h,allow:'GET'});
+  const who=await verifyGoogle(req,env);
+  if(!who.ok)return json({ok:false,error:who.error,code:who.code||'AUTH_FAILED'},who.status,h);
+  const key=url.searchParams.get('instrument_key')||'',tf=Number(url.searchParams.get('tf')||5),days=Number(url.searchParams.get('days')||5);
+  if(!validPaperKey(key)||![1,5,15].includes(tf)||!Number.isInteger(days)||days<1||days>10)return json({ok:false,error:'invalid instrument_key, timeframe (1/5/15), or days (1-10)'},400,h);
+  try{
+    const feed=env.FEED_HUB.getByName('main');
+    const qr=await feed.fetch('https://hub/quote?instrument_key='+encodeURIComponent(key));
+    const quoteBody=await qr.json().catch(()=>({}));
+    const hist=await fetchHistory(env,{instrument_key:key,tf,days});
+    if(!hist.body||!hist.body.ok)return json({ok:false,status:'WAIT',error:'Upstox candle history unavailable',history:hist.body||null},200,h);
+    const paperStub=env.PAPER_HUB.getByName('owner-'+who.sub);
+    const stateResp=await paperStub.fetch(new Request('https://paper/state',{headers:{'x-ai-boat-owner-sub':who.sub}}));
+    const paperState=stateResp.ok?(await stateResp.json()).state:null;
+    const minRR=Math.max(2,Number(paperState&&paperState.cfg&&paperState.cfg.rr)||2);
+    const result=evaluateAnalyzer({instrumentKey:key,candles:hist.body.candles,quote:quoteBody.quote||null,timeframe:tf,now:Date.now(),minRR});
+    const cfg=paperState&&paperState.cfg||{};const avail=Number(paperState&&paperState.avail)||0;const riskBudget=avail*(Number(cfg.riskPct)||0)/100;
+    const riskPerShare=result.entry&&result.stopLoss?Math.abs(result.entry-result.stopLoss):0;const qtyByRisk=riskPerShare>0?Math.floor(riskBudget/riskPerShare):0;const qtyByCash=result.entry>0?Math.floor(avail/result.entry):0;
+    const positions=paperState&&Array.isArray(paperState.positions)?paperState.positions:[];const equity=avail+positions.reduce((a,p)=>a+Number(p.notional||0)+(Number(p.last||p.entry)-Number(p.entry))*Number(p.qty||0)*Number(p.dir||1),0);
+    const exposure=positions.reduce((a,p)=>a+Number(p.notional||0),0);const exposureRoom=Math.max(0,equity*(Number(cfg.maxExposurePct)||0)/100-exposure);const qtyByExposure=result.entry>0?Math.floor(exposureRoom/result.entry):0;
+    const suggestedQty=result.status==='PASS'?Math.max(0,Math.min(qtyByRisk,qtyByCash,qtyByExposure)):0;
+    result.riskReview={paperEngineRunning:!!(paperState&&paperState.running&&!paperState.paused),riskBudgetINR:Math.round(riskBudget*100)/100,estimatedRiskPerShare:Math.round(riskPerShare*100)/100,suggestedMaxQty:suggestedQty,estimatedNotional:Math.round(suggestedQty*(result.entry||0)*100)/100,availableCapitalINR:avail,openPositions:positions.length,maxPositions:Number(cfg.maxPositions)||0,remainingTrades:Math.max(0,(Number(cfg.maxTrades)||0)-(Number(paperState&&paperState.dayN)||0)),eligibleToSubmit:!!(result.status==='PASS'&&paperState&&paperState.running&&!paperState.paused&&suggestedQty>0&&positions.length<(Number(cfg.maxPositions)||0)&&(Number(paperState.dayN)||0)<(Number(cfg.maxTrades)||0)),note:'Indicative sizing only. PaperHub independently revalidates every limit and live quote.'};
+    result.history={source:hist.body.source,partial:!!hist.body.partial,counts:hist.body.counts,fetchedAt:hist.body.fetchedAt};
+    return json({ok:true,result},200,h);
+  }catch(e){console.error('[AI-BOAT ANALYZER] evaluate_failed',{message:String(e&&e.message||e).slice(0,140)});return json({ok:false,status:'ERROR',error:'Analyzer could not complete; no trade decision was produced.'},503,h);}
+}
+
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname, h = cors(req, env);
@@ -358,6 +388,7 @@ export default {
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
+      if (p === '/api/analyzer/evaluate') return analyzerRoute(req, env, url, h);
       if (p === '/api/user/client-key') return clientKeyRoute(req, env, h);
       if (p.startsWith('/api/paper/')) return paperRoute(req, env, url, h);
       if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
@@ -388,7 +419,7 @@ export class FeedHub extends DurableObject {
     super(ctx, env);
     this.up = null; this.state = 'DISCONNECTED'; this.err = null; this.attempt = 0; this.nextAt = 0; this.lastMsg = 0; this.idleSince = 0;
     this.connecting = null; this.upKeys = new Map(); this.segments = {}; this.closing = new WeakSet();
-    this.paperSubs = new Map();
+    this.paperSubs = new Map(); this.tickCache = new Map();
     this.ready = this.ctx.blockConcurrencyWhile(async () => {
       const saved = await this.ctx.storage.get('paper_subscriptions');
       if (Array.isArray(saved)) this.paperSubs = new Map(saved.filter(x => Array.isArray(x) && typeof x[0] === 'string' && Array.isArray(x[1])).map(([owner, keys]) => [owner, new Set(keys.filter(k => typeof k === 'string' && INSTRUMENT_KEY_RE.test(k)))]).filter(([, keys]) => keys.size));
@@ -407,6 +438,7 @@ export class FeedHub extends DurableObject {
     if (p === '/paper-keys') return this.updatePaperKeys(req);
     if (p === '/ws') return this.acceptClient();
     if (p === '/status') return json(this.status());
+    if (p === '/quote') { const key=new URL(req.url).searchParams.get('instrument_key')||''; if(!INSTRUMENT_KEY_RE.test(key))return json({ok:false,error:'invalid instrument key'},400); const hit=this.tickCache.get(key); if(!hit)return json({ok:false,error:'no validated tick for this instrument',quote:null},404); return json({ok:true,quote:hit}); }
     if (p === '/connect') { if (!this.up) { this.nextAt = 0; await this.connect(); } await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED' || s === 'DISCONNECTED', 12000); this.touchIdle(); return json(this.status()); }
     if (p === '/reconnect') { const before = this.attempt; this.restart('manual reconnect test'); await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED', 15000); this.touchIdle(); return json({ reconnected: this.state === 'LIVE', attemptsBefore: before, status: this.status() }); }
     return json({ error: 'not found' }, 404);
@@ -538,6 +570,8 @@ export class FeedHub extends DurableObject {
     this.stats.consecutive = 0; this.stats.frames++; this.lastMsg = Date.now();
     if (this.state !== 'LIVE') { this.attempt = 0; this.setState('LIVE'); }
     const n = normalize(resp); this.stats.dropped += n.dropped;
+    for (const [key,tick] of Object.entries(n.ticks||{})) { if (Number.isFinite(tick.ltp)&&tick.ltp>0&&Number.isFinite(tick.ltt)&&tick.ltt>0) { this.tickCache.set(key,{...tick,receivedAt:Date.now()}); } }
+    while(this.tickCache.size>2000)this.tickCache.delete(this.tickCache.keys().next().value);
     if (n.type === 'market_info') { this.segments = n.segments; this.broadcast({ type: 'market_info', ts: n.ts, segments: n.segments, source: 'UPSTOX_V3' }); return; }
     if (!n.count) return;
     this.stats.ticks += n.count;

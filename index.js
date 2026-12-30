@@ -6,6 +6,9 @@ import fixtures from './fixtures.js';
 import { fetchHistory } from './history.js';
 import { PaperHub } from './paper-hub.js';
 import { evaluateAnalyzer } from './analyzer.js';
+import { run13Tools } from './analyzer-tools.js';
+import { isIndiaMarketWindow, filterKeysForOpenExchanges } from './analyzer-scheduler.js';
+import { fetchAnalyzerProviderData, getUpstoxExchangeStatus } from './analyzer-providers.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -212,6 +215,10 @@ async function cloudRoute(req, env, p, h) {
       return json({ ok: true, version: Number(row && row.version) || expected + 1, updated_at: now }, 200, h);
     }
     if (p === '/api/cloud/clear' && req.method === 'DELETE') {
+      if (env.FEED_HUB) {
+        const clearResp = await env.FEED_HUB.getByName('main').fetch(new Request('https://hub/analyzer-clear', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ownerSub:who.sub}) }));
+        if (!clearResp.ok) return json({ ok:false, error:'Analyzer background data could not be cleared; Cloud settings were retained.' }, 503, h);
+      }
       await db.prepare('DELETE FROM cloud_state WHERE google_sub=?').bind(who.sub).run();
       return json({ ok: true, cleared: true }, 200, h);
     }
@@ -380,7 +387,126 @@ async function analyzerRoute(req, env, url, h) {
 }
 
 
+// Authenticated automatic scan of a bounded list of already-subscribed, verified instruments.
+// This runs while the dashboard requests it; it is not a background scheduler.
+async function analyzerAutoScanRoute(req, env, h) {
+  if (req.method !== 'POST') return json({ ok:false, error:'method not allowed' },405,{...h,allow:'POST'});
+  const who=await verifyGoogle(req,env);
+  if(!who.ok)return json({ok:false,error:who.error,code:who.code||'AUTH_FAILED'},who.status,h);
+  let body; try { body=await req.json(); } catch { return json({ok:false,error:'invalid JSON'},400,h); }
+  const keys=body&&body.instrumentKeys, tf=Number(body&&body.timeframe||5), days=Number(body&&body.days||5);
+  if(!Array.isArray(keys)||!keys.length||keys.length>12||keys.some(k=>!validPaperKey(k))||new Set(keys).size!==keys.length||![1,5,15].includes(tf)||!Number.isInteger(days)||days<1||days>5)
+    return json({ok:false,error:'send 1-12 unique verified instrument keys; timeframe 1/5/15; days 1-5'},400,h);
+  try {
+    const feed=env.FEED_HUB.getByName('main');
+    const savedKeys = await feed.fetch(new Request('https://hub/analyzer-keys', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ownerSub:who.sub,keys}) }));
+    if (!savedKeys.ok) return json({ok:false,error:'Could not persist verified Analyzer watchlist for background scanning'},503,h);
+    const paperStub=env.PAPER_HUB.getByName('owner-'+who.sub);
+    const stateResp=await paperStub.fetch(new Request('https://paper/state',{headers:{'x-ai-boat-owner-sub':who.sub}}));
+    const paperState=stateResp.ok?(await stateResp.json()).state:null;
+    const minRR=Math.max(2,Number(paperState&&paperState.cfg&&paperState.cfg.rr)||2);
+    const providerData=await getCachedAnalyzerProviderData(feed,env,who.sub,keys);
+    const results=[];
+    const scanOne=async key=>{
+      try {
+        const qr=await feed.fetch('https://hub/quote?instrument_key='+encodeURIComponent(key));
+        const quoteBody=await qr.json().catch(()=>({}));
+        const hist=await fetchHistory(env,{instrument_key:key,tf,days});
+        if(!hist.body||!hist.body.ok){const technical={status:'WAIT',direction:'NONE',reasons:['Historical candles unavailable']};const stack=run13Tools({instrumentKey:key,candles:[],quote:quoteBody.quote||null,technical,paperState,disclosures:{...providerData,shareholding:providerData.shareholding[key]||[]},now:Date.now()});return {...stack,score:0,status:'WAIT',reason:'Historical candles unavailable',technical,tradeExecution:false};}
+        const now=Date.now();
+        const technical=evaluateAnalyzer({instrumentKey:key,candles:hist.body.candles,quote:quoteBody.quote||null,timeframe:tf,now,minRR});
+        const stack=run13Tools({instrumentKey:key,candles:hist.body.candles,quote:quoteBody.quote||null,technical,paperState,disclosures:{...providerData,shareholding:providerData.shareholding[key]||[]},now});
+        return {...stack,technical,history:{source:hist.body.source,partial:!!hist.body.partial,counts:hist.body.counts,fetchedAt:hist.body.fetchedAt}};
+      } catch (e) {
+        const technical={status:'WAIT',direction:'NONE',reasons:['Instrument scan failed safely']};const stack=run13Tools({instrumentKey:key,candles:[],quote:null,technical,paperState,disclosures:{...providerData,shareholding:providerData.shareholding[key]||[]},now:Date.now()});return {...stack,score:0,status:'WAIT',reason:'This instrument scan failed safely: '+String(e&&e.message||e).slice(0,100),technical,tradeExecution:false};
+      }
+    };
+    // Small batches avoid a burst against the historical-data endpoint.
+    for(let i=0;i<keys.length;i+=3){
+      const batch=await Promise.all(keys.slice(i,i+3).map(scanOne));
+      results.push(...batch);
+    }
+    results.sort((a,b)=>(b.score||0)-(a.score||0));
+    const candidates=results.filter(x=>x.status==='CANDIDATE').slice(0,10);
+    return json({ok:true,mode:'DASHBOARD_SCAN_AND_CLOUDFLARE_BACKGROUND',timeframe:tf,checkedAt:Date.now(),scanned:results.length,candidateCount:candidates.length,candidates,results,limits:{maxInstruments:12,autoOrderExecution:false,backgroundWhenDashboardClosed:true,cronEveryMinutes:2},note:'The first successful scan saves the selected watchlist for scheduled Cloudflare background scans. Candidates are research outputs only; no trade is opened. PaperHub remains the only authority for every Paper entry.'},200,h);
+  } catch(e) {
+    console.error('[AI-BOAT AUTO ANALYZER] scan_failed',{message:String(e&&e.message||e).slice(0,140)});
+    return json({ok:false,error:'Automatic Analyzer scan failed safely; no trade was proposed.'},503,h);
+  }
+}
+
+
+async function getCachedAnalyzerProviderData(feed, env, ownerSub, keys) {
+  const cacheUrl = 'https://hub/provider-cache?ownerSub=' + encodeURIComponent(ownerSub);
+  const cachedResp = await feed.fetch(cacheUrl);
+  const cachedBody = await cachedResp.json().catch(() => ({}));
+  const keysSignature = [...new Set(keys)].sort().join('|');
+  if (cachedBody?.cache && cachedBody.cache.keysSignature === keysSignature && Date.now() - Number(cachedBody.cache.checkedAt || 0) < 15 * 60 * 1000) return cachedBody.cache.data;
+  const data = await fetchAnalyzerProviderData(env, keys);
+  await feed.fetch(new Request('https://hub/provider-cache', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ ownerSub, cache:{ checkedAt:Date.now(), keysSignature, data } }) }));
+  return data;
+}
+
+async function runOwnerBackgroundScan(env, ownerSub, keys, feed) {
+  const paperStub = env.PAPER_HUB.getByName('owner-' + ownerSub);
+  const stateResp = await paperStub.fetch(new Request('https://paper/state', { headers: { 'x-ai-boat-owner-sub': ownerSub } }));
+  const paperState = stateResp.ok ? (await stateResp.json()).state : null;
+  const minRR = Math.max(2, Number(paperState?.cfg?.rr) || 2);
+  const providerData = await getCachedAnalyzerProviderData(feed, env, ownerSub, keys.slice(0,12));
+  const results = [];
+  for (let i = 0; i < Math.min(keys.length, 12); i += 2) {
+    const batch = await Promise.all(keys.slice(i, i + 2).map(async key => {
+      try {
+        const qr = await feed.fetch('https://hub/quote?instrument_key=' + encodeURIComponent(key));
+        const quoteBody = await qr.json().catch(() => ({}));
+        const hist = await fetchHistory(env, { instrument_key: key, tf: 5, days: 5 });
+        if (!hist.body?.ok) {
+          const technical = { status: 'WAIT', direction: 'NONE', reasons: ['Historical candles unavailable'] };
+          const stack = run13Tools({ instrumentKey: key, candles: [], quote: quoteBody.quote || null, technical, paperState, disclosures: { ...providerData, shareholding: providerData.shareholding[key] || [] }, now: Date.now() });
+          return { ...stack, status: 'WAIT', score: 0, technical, reason: 'Historical candles unavailable' };
+        }
+        const now = Date.now();
+        const technical = evaluateAnalyzer({ instrumentKey: key, candles: hist.body.candles, quote: quoteBody.quote || null, timeframe: 5, now, minRR });
+        const stack = run13Tools({ instrumentKey: key, candles: hist.body.candles, quote: quoteBody.quote || null, technical, paperState, disclosures: { ...providerData, shareholding: providerData.shareholding[key] || [] }, now });
+        return { ...stack, technical, history: { source: hist.body.source, partial: !!hist.body.partial, fetchedAt: hist.body.fetchedAt } };
+      } catch (e) {
+        const technical = { status: 'WAIT', direction: 'NONE', reasons: ['Background scan failed safely'] };
+        return { instrumentKey: key, status: 'WAIT', score: 0, technical, error: 'Scan failed safely' };
+      }
+    }));
+    results.push(...batch);
+  }
+  results.sort((a, b) => (b.score || 0) - (a.score || 0));
+  const snapshot = { mode: 'CLOUDFLARE_BACKGROUND', ownerSub, checkedAt: Date.now(), scanned: results.length, candidateCount: results.filter(x => x.status === 'CANDIDATE').length, results, candidates: results.filter(x => x.status === 'CANDIDATE').slice(0, 10), limits: { maxInstruments: 12, autoOrderExecution: false }, note: 'Background research only. No Paper position is opened; PaperHub remains authoritative.' };
+  await feed.fetch(new Request('https://hub/analyzer-results', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ownerSub, snapshot }) }));
+  return snapshot;
+}
+
+async function runBackgroundScheduler(env) {
+  const now = Date.now();
+  if (!isIndiaMarketWindow(now)) return { skipped: 'OUTSIDE_IST_MARKET_WINDOW' };
+  if (!env.FEED_HUB || !env.PAPER_HUB) return { skipped: 'REQUIRED_BINDING_MISSING' };
+  const marketStatuses = await getUpstoxExchangeStatus(env);
+  if (!marketStatuses || !Object.values(marketStatuses).some(status => status === 'NORMAL_OPEN')) return { skipped: 'UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE' };
+  const feed = env.FEED_HUB.getByName('main');
+  const subsResp = await feed.fetch('https://hub/analyzer-snapshot');
+  if (!subsResp.ok) return { skipped: 'FEED_SUBSCRIPTIONS_UNAVAILABLE' };
+  const subs = await subsResp.json();
+  const owners = Array.isArray(subs.owners) ? subs.owners : [];
+  const scanned = [];
+  for (const owner of owners) {
+    const ownerSub = String(owner.ownerSub || '');
+    if (!ownerSub || ownerSub.length > 255) continue;
+    const keys = filterKeysForOpenExchanges((Array.isArray(owner.keys) ? owner.keys : []).filter(validPaperKey), marketStatuses).slice(0, 12);
+    if (!keys.length) continue;
+    scanned.push(await runOwnerBackgroundScan(env, ownerSub, keys, feed));
+  }
+  return { scannedOwners: scanned.length, scannedInstruments: scanned.reduce((n, x) => n + x.scanned, 0), at: now };
+}
+
+
 export default {
+  async scheduled(controller, env, ctx) { ctx.waitUntil(runBackgroundScheduler(env).catch(e => { console.error('[AI-BOAT CRON] failed safely', { message: errMsg(e) }); })); },
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname, h = cors(req, env);
     try {
@@ -389,6 +515,13 @@ export default {
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
       if (p === '/api/analyzer/evaluate') return analyzerRoute(req, env, url, h);
+      if (p === '/api/analyzer/auto-scan') return analyzerAutoScanRoute(req, env, h);
+      if (p === '/api/analyzer/background-results') {
+        if (req.method !== 'GET') return json({ ok:false, error:'method not allowed' },405,{...h,allow:'GET'});
+        const who = await verifyGoogle(req, env); if (!who.ok) return json({ok:false,error:who.error,code:who.code||'AUTH_FAILED'},who.status,h);
+        const feed = env.FEED_HUB.getByName('main'); const r = await feed.fetch('https://hub/analyzer-results?ownerSub='+encodeURIComponent(who.sub));
+        return new Response(r.body,{status:r.status,headers:{...Object.fromEntries(r.headers),...h}});
+      }
       if (p === '/api/user/client-key') return clientKeyRoute(req, env, h);
       if (p.startsWith('/api/paper/')) return paperRoute(req, env, url, h);
       if (!env.CLIENT_KEY || env.CLIENT_KEY.length < 16) return json({ error: 'CLIENT_KEY secret is missing or shorter than 16 characters; refusing all protected routes' }, 503, h);
@@ -419,16 +552,18 @@ export class FeedHub extends DurableObject {
     super(ctx, env);
     this.up = null; this.state = 'DISCONNECTED'; this.err = null; this.attempt = 0; this.nextAt = 0; this.lastMsg = 0; this.idleSince = 0;
     this.connecting = null; this.upKeys = new Map(); this.segments = {}; this.closing = new WeakSet();
-    this.paperSubs = new Map(); this.tickCache = new Map();
+    this.paperSubs = new Map(); this.analyzerSubs = new Map(); this.tickCache = new Map();
     this.ready = this.ctx.blockConcurrencyWhile(async () => {
       const saved = await this.ctx.storage.get('paper_subscriptions');
       if (Array.isArray(saved)) this.paperSubs = new Map(saved.filter(x => Array.isArray(x) && typeof x[0] === 'string' && Array.isArray(x[1])).map(([owner, keys]) => [owner, new Set(keys.filter(k => typeof k === 'string' && INSTRUMENT_KEY_RE.test(k)))]).filter(([, keys]) => keys.size));
+      const analyzerSaved = await this.ctx.storage.get('analyzer_subscriptions');
+      if (Array.isArray(analyzerSaved)) this.analyzerSubs = new Map(analyzerSaved.filter(x => Array.isArray(x) && typeof x[0] === 'string' && Array.isArray(x[1])).map(([owner, keys]) => [owner, keys.filter(k => typeof k === 'string' && INSTRUMENT_KEY_RE.test(k)).slice(0,12)]).filter(([, keys]) => keys.length));
     });
     this.stats = { frames: 0, ticks: 0, paperTickBatches: 0, dropped: 0, decodeErrors: 0, consecutive: 0 };
   }
   status() {
     const now = Date.now();
-    return { state: this.state, live: this.state === 'LIVE', clients: this.ctx.getWebSockets().length, paperAccounts: this.paperSubs.size, paperKeys: [...this.paperSubs.values()].reduce((n, keys) => n + keys.size, 0), upstreamKeys: this.upKeys.size, segments: this.segments, lastMessageAgeMs: this.lastMsg ? now - this.lastMsg : null, reconnectAttempts: this.attempt, nextRetryInMs: this.nextAt > now ? this.nextAt - now : 0, lastError: this.err, stats: this.stats, note: 'LIVE means a real Upstox frame was decoded recently. It does not mean the market is open; see segments.' };
+    return { state: this.state, live: this.state === 'LIVE', clients: this.ctx.getWebSockets().length, paperAccounts: this.paperSubs.size, paperKeys: [...this.paperSubs.values()].reduce((n, keys) => n + keys.size, 0), analyzerAccounts: this.analyzerSubs.size, analyzerKeys: [...this.analyzerSubs.values()].reduce((n, keys) => n + keys.length, 0), upstreamKeys: this.upKeys.size, segments: this.segments, lastMessageAgeMs: this.lastMsg ? now - this.lastMsg : null, reconnectAttempts: this.attempt, nextRetryInMs: this.nextAt > now ? this.nextAt - now : 0, lastError: this.err, stats: this.stats, note: 'LIVE means a real Upstox frame was decoded recently. It does not mean the market is open; see segments.' };
   }
   setState(s) { if (this.state !== s) { this.state = s; this.broadcast({ type: 'status', status: this.status() }); } }
 
@@ -436,12 +571,76 @@ export class FeedHub extends DurableObject {
     await this.ready;
     const p = new URL(req.url).pathname;
     if (p === '/paper-keys') return this.updatePaperKeys(req);
+    if (p === '/paper-snapshot') return json({ owners: [...this.paperSubs.entries()].map(([ownerSub, keys]) => ({ ownerSub, keys: [...keys] })) });
+    if (p === '/analyzer-keys') return this.updateAnalyzerKeys(req);
+    if (p === '/analyzer-clear') return this.clearAnalyzerData(req);
+    if (p === '/analyzer-snapshot') return json({ owners: [...this.analyzerSubs.entries()].map(([ownerSub, keys]) => ({ ownerSub, keys })) });
+    if (p === '/provider-cache') return this.providerCache(req);
+    if (p === '/analyzer-results') return this.analyzerResults(req);
     if (p === '/ws') return this.acceptClient();
     if (p === '/status') return json(this.status());
     if (p === '/quote') { const key=new URL(req.url).searchParams.get('instrument_key')||''; if(!INSTRUMENT_KEY_RE.test(key))return json({ok:false,error:'invalid instrument key'},400); const hit=this.tickCache.get(key); if(!hit)return json({ok:false,error:'no validated tick for this instrument',quote:null},404); return json({ok:true,quote:hit}); }
     if (p === '/connect') { if (!this.up) { this.nextAt = 0; await this.connect(); } await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED' || s === 'DISCONNECTED', 12000); this.touchIdle(); return json(this.status()); }
     if (p === '/reconnect') { const before = this.attempt; this.restart('manual reconnect test'); await this.waitFor(s => s === 'LIVE' || s === 'AUTH_FAILED', 15000); this.touchIdle(); return json({ reconnected: this.state === 'LIVE', attemptsBefore: before, status: this.status() }); }
     return json({ error: 'not found' }, 404);
+  }
+  async clearAnalyzerData(req) {
+    if (req.method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
+    let body; try { body = await req.json(); } catch { return json({ ok: false, error: 'invalid JSON' }, 400); }
+    const ownerSub = String(body?.ownerSub || '');
+    if (!ownerSub || ownerSub.length > 255) return json({ ok: false, error: 'invalid owner' }, 400);
+    this.analyzerSubs.delete(ownerSub);
+    await this.ctx.storage.delete('analyzer_provider_cache:' + ownerSub);
+    await this.ctx.storage.delete('analyzer_results:' + ownerSub);
+    await this.ctx.storage.put('analyzer_subscriptions', [...this.analyzerSubs.entries()]);
+    this.syncUpstream();
+    this.armAlarm();
+    return json({ ok: true, cleared: true });
+  }
+  async providerCache(req) {
+    const url = new URL(req.url);
+    if (req.method === 'GET') {
+      const ownerSub = url.searchParams.get('ownerSub') || '';
+      if (!ownerSub || ownerSub.length > 255) return json({ ok: false, error: 'invalid owner' }, 400);
+      return json({ ok: true, cache: await this.ctx.storage.get('analyzer_provider_cache:' + ownerSub) || null });
+    }
+    if (req.method === 'POST') {
+      let body; try { body = await req.json(); } catch { return json({ ok: false, error: 'invalid JSON' }, 400); }
+      const ownerSub = String(body?.ownerSub || ''), cache = body?.cache;
+      if (!ownerSub || ownerSub.length > 255 || !cache || !Number.isFinite(cache.checkedAt) || !cache.data || typeof cache.data !== 'object') return json({ ok: false, error: 'invalid provider cache' }, 400);
+      await this.ctx.storage.put('analyzer_provider_cache:' + ownerSub, cache);
+      return json({ ok: true });
+    }
+    return json({ ok: false, error: 'method not allowed' }, 405);
+  }
+  async updateAnalyzerKeys(req) {
+    if (req.method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
+    let body; try { body = await req.json(); } catch { return json({ ok: false, error: 'invalid JSON' }, 400); }
+    const ownerSub = String(body?.ownerSub || ''), keys = body?.keys;
+    if (!ownerSub || ownerSub.length > 255 || !Array.isArray(keys) || !keys.length || keys.length > 12 || keys.some(k => !validPaperKey(k)) || new Set(keys).size !== keys.length) return json({ ok: false, error: 'expected 1-12 unique verified instrument keys' }, 400);
+    this.analyzerSubs.set(ownerSub, [...keys]);
+    await this.ctx.storage.put('analyzer_subscriptions', [...this.analyzerSubs.entries()]);
+    this.syncUpstream();
+    if (isIndiaMarketWindow(Date.now()) && !this.up && !this.connecting && Date.now() >= this.nextAt) this.ensureUpstream();
+    this.armAlarm();
+    return json({ ok: true, keys: keys.length });
+  }
+  async analyzerResults(req) {
+    const url = new URL(req.url);
+    if (req.method === 'GET') {
+      const ownerSub = url.searchParams.get('ownerSub') || '';
+      if (!ownerSub || ownerSub.length > 255) return json({ ok: false, error: 'invalid owner' }, 400);
+      const snapshot = await this.ctx.storage.get('analyzer_results:' + ownerSub);
+      return json({ ok: true, snapshot: snapshot || null });
+    }
+    if (req.method === 'POST') {
+      let body; try { body = await req.json(); } catch { return json({ ok: false, error: 'invalid JSON' }, 400); }
+      const ownerSub = String(body?.ownerSub || ''), snapshot = body?.snapshot;
+      if (!ownerSub || ownerSub.length > 255 || !snapshot || snapshot.ownerSub !== ownerSub || !Array.isArray(snapshot.results) || snapshot.results.length > 12) return json({ ok: false, error: 'invalid analyzer snapshot' }, 400);
+      await this.ctx.storage.put('analyzer_results:' + ownerSub, snapshot);
+      return json({ ok: true, checkedAt: snapshot.checkedAt });
+    }
+    return json({ ok: false, error: 'method not allowed' }, 405);
   }
   async updatePaperKeys(req) {
     if (req.method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405, { allow: 'POST' });
@@ -494,6 +693,7 @@ export class FeedHub extends DurableObject {
     const d = new Map();
     for (const [w, ks] of this.clientKeys()) { if (w === skip) continue; for (const [k, mode] of Object.entries(ks)) if (!d.has(k) || RANK[mode] > RANK[d.get(k)]) d.set(k, mode); }
     for (const keys of this.paperSubs.values()) for (const k of keys) if (!d.has(k) || RANK.full > RANK[d.get(k)]) d.set(k, 'full');
+    if (isIndiaMarketWindow(Date.now())) for (const keys of this.analyzerSubs.values()) for (const k of keys) if (!d.has(k)) d.set(k, 'ltpc');
     return d;
   }
   changeSubs(ws, m) {
@@ -594,15 +794,15 @@ export class FeedHub extends DurableObject {
     }
   }
   broadcast(o) { const s = JSON.stringify(o); for (const w of this.ctx.getWebSockets()) { try { w.send(s); } catch (e) { /* closed */ } } }
-  armAlarm() { if (this.ctx.getWebSockets().length || this.paperSubs.size || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
+  armAlarm() { if (this.ctx.getWebSockets().length || this.paperSubs.size || (this.analyzerSubs.size && isIndiaMarketWindow(Date.now())) || this.up || this.connecting || this.nextAt > Date.now()) this.ctx.storage.setAlarm(Date.now() + 20000).catch(() => {}); }
   async alarm() {
     await this.ready;
-    const now = Date.now(), clients = this.ctx.getWebSockets().length, paperActive = this.paperSubs.size > 0;
-    if (!clients && !paperActive) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients or paper positions'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
+    const now = Date.now(), clients = this.ctx.getWebSockets().length, paperActive = this.paperSubs.size > 0, analyzerActive = this.analyzerSubs.size > 0 && isIndiaMarketWindow(now);
+    if (!clients && !paperActive && !analyzerActive) { if (!this.idleSince) this.idleSince = now; if (now - this.idleSince > 60000) { this.closeUp('no dashboard clients, paper positions or Analyzer watchlists'); this.setState('DISCONNECTED'); this.attempt = 0; this.nextAt = 0; return; } } else this.idleSince = 0;
     if (this.up && this.lastMsg && now - this.lastMsg > 180000) this.restart('no data for 180s');
     else if (this.state === 'LIVE' && now - this.lastMsg > 60000) this.setState('STALE');
     else if (this.state === 'STALE' && now - this.lastMsg <= 60000) this.setState('LIVE');
-    if (!this.up && (clients || paperActive) && now >= this.nextAt) this.connect();
+    if (!this.up && (clients || paperActive || analyzerActive) && now >= this.nextAt) this.connect();
     if (clients) this.broadcast({ type: 'status', status: this.status() });
     this.armAlarm();
   }

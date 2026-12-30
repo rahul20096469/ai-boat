@@ -4,10 +4,31 @@
   "main": "index.js",
   "compatibility_date": "2026-04-07",
   "durable_objects": {
-    "bindings": [{ "name": "FEED_HUB", "class_name": "FeedHub" }, { "name": "PAPER_HUB", "class_name": "PaperHub" }]
+    "bindings": [
+      {
+        "name": "FEED_HUB",
+        "class_name": "FeedHub"
+      },
+      {
+        "name": "PAPER_HUB",
+        "class_name": "PaperHub"
+      }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FeedHub"] },
-    { "tag": "v2", "new_sqlite_classes": ["PaperHub"] }],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "FeedHub"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "PaperHub"
+      ]
+    }
+  ],
   "d1_databases": [
     {
       "binding": "AI_BOAT_DB",
@@ -20,5 +41,12 @@
     "UPSTOX_PLUS": "false",
     "GOOGLE_CLIENT_ID": "669898235183-6n5k7jn61chbk8f7voem3absakvitehi.apps.googleusercontent.com"
   },
-  "observability": { "enabled": true }
+  "observability": {
+    "enabled": true
+  },
+  "triggers": {
+    "crons": [
+      "*/2 * * * *"
+    ]
+  }
 }

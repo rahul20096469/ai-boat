@@ -6,7 +6,7 @@
 //   Authorization header to Upstox. It never appears in a response body, an error message or a log line.
 // * Pure module (no 'cloudflare:workers' import) so it can be unit-tested in plain Node with a mocked fetch.
 
-export const SUPPORTED_TF = [1, 5, 15];            // minutes
+export const SUPPORTED_TF = [1, 5, 15, 60];         // minutes; 60-minute context candles
 export const MIN_DAYS = 1, MAX_DAYS = 10, DEFAULT_DAYS = 5;
 export const SOURCE = 'UPSTOX_HISTORICAL_V3';
 
@@ -40,9 +40,9 @@ const strictInt = v => (typeof v === 'number' && Number.isInteger(v)) || (typeof
 export function validateParams(q) {
   const ik = validateInstrumentKey(q && q.instrument_key);
   if (!ik.ok) return ik;
-  if (q.tf === undefined || q.tf === null || q.tf === '') return { ok: false, kind: 'invalid_tf', error: 'tf is required: 1, 5 or 15 (minutes)' };
+  if (q.tf === undefined || q.tf === null || q.tf === '') return { ok: false, kind: 'invalid_tf', error: 'tf is required: 1, 5, 15 or 60 (minutes)' };
   const tf = strictInt(q.tf) ? Number(q.tf) : NaN;
-  if (!SUPPORTED_TF.includes(tf)) return { ok: false, kind: 'invalid_tf', error: 'tf must be 1, 5 or 15 (minutes)' };
+  if (!SUPPORTED_TF.includes(tf)) return { ok: false, kind: 'invalid_tf', error: 'tf must be 1, 5, 15 or 60 (minutes)' };
   let days = DEFAULT_DAYS;
   if (q.days !== undefined && q.days !== null && q.days !== '') {
     days = strictInt(q.days) ? Number(q.days) : NaN;

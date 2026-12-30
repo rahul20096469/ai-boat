@@ -9,6 +9,7 @@ import { evaluateAnalyzer } from './analyzer.js';
 import { run13Tools } from './analyzer-tools.js';
 import { isIndiaMarketWindow, filterKeysForOpenExchanges } from './analyzer-scheduler.js';
 import { fetchAnalyzerProviderData, getUpstoxExchangeStatus } from './analyzer-providers.js';
+import { persistPerformanceRun, summarizePerformanceRows } from './performance.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -66,7 +67,7 @@ async function handleHistory(req, url, env, h) {
 
 // Google owner authentication + D1 Cloud Sync. Kept separate from the read-only Upstox feed auth.
 let GOOGLE_JWKS_CACHE = null, GOOGLE_JWKS_AT = 0;
-const CLOUD_KEYS = new Set(['aiBoatSharedPrefs','paperbot_v1','paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','paperbot_set','ab_recent','ab_custom_theme','paperbot_cal','paperbot_chat','paperbot_livecfg']);
+const CLOUD_KEYS = new Set(['aiBoatSharedPrefs','paperbot_lv','paperbot_cs','paperbot_hs','paperbot_ui','ab_recent','ab_custom_theme','paperbot_cal','paperbot_livecfg']);
 const b64u = s => { const x = String(s).replace(/-/g, '+').replace(/_/g, '/'); return atob(x + '='.repeat((4 - x.length % 4) % 4)); };
 async function googleKeys(force = false) {
   if (!force && GOOGLE_JWKS_CACHE && Date.now() - GOOGLE_JWKS_AT < 300000) return GOOGLE_JWKS_CACHE;
@@ -358,12 +359,39 @@ async function paperRoute(req, env, url, h) {
   return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers });
 }
 
+async function analyzerPerformanceRoute(req, env, url, h) {
+  if (req.method !== 'GET') return json({ ok:false, error:'method not allowed' },405,{...h,allow:'GET'});
+  const who = await verifyGoogle(req, env);
+  if (!who.ok) return json({ ok:false, error:who.error, code:who.code||'AUTH_FAILED' },who.status,h);
+  if (!env.AI_BOAT_DB) return json({ ok:false, error:'D1 binding AI_BOAT_DB is missing' },503,h);
+  const limitRaw = Number(url.searchParams.get('limit') || 100);
+  const limit = Number.isInteger(limitRaw) ? Math.max(1,Math.min(500,limitRaw)) : 100;
+  const tool = url.searchParams.get('tool');
+  const instrumentKey = url.searchParams.get('instrument_key');
+  if (tool && (tool.length > 64 || !/^[A-Za-z0-9 _-]+$/.test(tool))) return json({ok:false,error:'invalid tool filter'},400,h);
+  if (instrumentKey && (instrumentKey.length > 160 || !validPaperKey(instrumentKey))) return json({ok:false,error:'invalid instrument_key filter'},400,h);
+  try {
+    let sql = 'SELECT id, run_id, instrument_key, tool_name, tool_index, status, bucket, checked_at, mode, result_json FROM analyzer_performance WHERE google_sub=?';
+    const args = [who.sub];
+    if (tool) { sql += ' AND tool_name=?'; args.push(tool); }
+    if (instrumentKey) { sql += ' AND instrument_key=?'; args.push(instrumentKey); }
+    sql += ' ORDER BY checked_at DESC, id DESC LIMIT ?'; args.push(limit);
+    const result = await env.AI_BOAT_DB.prepare(sql).bind(...args).all();
+    const rows = Array.isArray(result?.results) ? result.results : [];
+    const records = rows.map(row => ({ id:row.id, runId:row.run_id, instrumentKey:row.instrument_key, tool:row.tool_name, status:row.status, bucket:row.bucket, checkedAt:row.checked_at, mode:row.mode, result:(()=>{try{return JSON.parse(row.result_json)}catch{return {unreadable:true}}})() }));
+    return json({ok:true,records,summary:summarizePerformanceRows(rows),limit,hasMore:rows.length===limit,source:'CLOUDFLARE_D1',note:'Counts represent unique per-run, per-instrument, per-tool ledger rows; DATA_READY is counted separately from PASS.'},200,h);
+  } catch (e) {
+    console.error('[AI-BOAT PERFORMANCE] read_failed',{message:errMsg(e)});
+    return json({ok:false,error:'Performance Ledger unavailable. Confirm migration 0002_analyzer_performance.sql has been applied.'},503,h);
+  }
+}
+
 async function analyzerRoute(req, env, url, h) {
   if (req.method !== 'GET') return json({ok:false,error:'method not allowed'},405,{...h,allow:'GET'});
   const who=await verifyGoogle(req,env);
   if(!who.ok)return json({ok:false,error:who.error,code:who.code||'AUTH_FAILED'},who.status,h);
   const key=url.searchParams.get('instrument_key')||'',tf=Number(url.searchParams.get('tf')||5),days=Number(url.searchParams.get('days')||5);
-  if(!validPaperKey(key)||![1,5,15].includes(tf)||!Number.isInteger(days)||days<1||days>10)return json({ok:false,error:'invalid instrument_key, timeframe (1/5/15), or days (1-10)'},400,h);
+  if(!validPaperKey(key)||![1,5,15,60].includes(tf)||!Number.isInteger(days)||days<1||days>10)return json({ok:false,error:'invalid instrument_key, timeframe (1/5/15/60 minutes), or days (1-10)'},400,h);
   try{
     const feed=env.FEED_HUB.getByName('main');
     const qr=await feed.fetch('https://hub/quote?instrument_key='+encodeURIComponent(key));
@@ -382,7 +410,14 @@ async function analyzerRoute(req, env, url, h) {
     const suggestedQty=result.status==='PASS'?Math.max(0,Math.min(qtyByRisk,qtyByCash,qtyByExposure)):0;
     result.riskReview={paperEngineRunning:!!(paperState&&paperState.running&&!paperState.paused),riskBudgetINR:Math.round(riskBudget*100)/100,estimatedRiskPerShare:Math.round(riskPerShare*100)/100,suggestedMaxQty:suggestedQty,estimatedNotional:Math.round(suggestedQty*(result.entry||0)*100)/100,availableCapitalINR:avail,openPositions:positions.length,maxPositions:Number(cfg.maxPositions)||0,remainingTrades:Math.max(0,(Number(cfg.maxTrades)||0)-(Number(paperState&&paperState.dayN)||0)),eligibleToSubmit:!!(result.status==='PASS'&&paperState&&paperState.running&&!paperState.paused&&suggestedQty>0&&positions.length<(Number(cfg.maxPositions)||0)&&(Number(paperState.dayN)||0)<(Number(cfg.maxTrades)||0)),note:'Indicative sizing only. PaperHub independently revalidates every limit and live quote.'};
     result.history={source:hist.body.source,partial:!!hist.body.partial,counts:hist.body.counts,fetchedAt:hist.body.fetchedAt};
-    return json({ok:true,result},200,h);
+    const providerData=await getCachedAnalyzerProviderData(feed,env,who.sub,[key]);
+    const stack=run13Tools({instrumentKey:key,candles:hist.body.candles,quote:quoteBody.quote||null,technical:result,paperState,disclosures:{...providerData,shareholding:providerData.shareholding[key]||[]},now:Date.now()});
+    const runId=crypto.randomUUID();
+    const analysisResult={...stack,technical:result,history:result.history,riskReview:result.riskReview,runId};
+    let performanceLedger={ok:false,error:'D1 binding AI_BOAT_DB is missing'};
+    try { if(env.AI_BOAT_DB) performanceLedger={ok:true,runId,...await persistPerformanceRun(env.AI_BOAT_DB,{ownerSub:who.sub,runId,instrumentKey:key,results:stack.tools,checkedAt:Date.now(),mode:'MANUAL'})}; }
+    catch(e){ console.error('[AI-BOAT PERFORMANCE] manual_write_failed',{message:errMsg(e)}); performanceLedger={ok:false,runId,error:'Ledger migration missing or D1 write failed'}; }
+    return json({ok:true,result:analysisResult,performanceLedger},200,h);
   }catch(e){console.error('[AI-BOAT ANALYZER] evaluate_failed',{message:String(e&&e.message||e).slice(0,140)});return json({ok:false,status:'ERROR',error:'Analyzer could not complete; no trade decision was produced.'},503,h);}
 }
 
@@ -395,8 +430,9 @@ async function analyzerAutoScanRoute(req, env, h) {
   if(!who.ok)return json({ok:false,error:who.error,code:who.code||'AUTH_FAILED'},who.status,h);
   let body; try { body=await req.json(); } catch { return json({ok:false,error:'invalid JSON'},400,h); }
   const keys=body&&body.instrumentKeys, tf=Number(body&&body.timeframe||5), days=Number(body&&body.days||5);
-  if(!Array.isArray(keys)||!keys.length||keys.length>12||keys.some(k=>!validPaperKey(k))||new Set(keys).size!==keys.length||![1,5,15].includes(tf)||!Number.isInteger(days)||days<1||days>5)
-    return json({ok:false,error:'send 1-12 unique verified instrument keys; timeframe 1/5/15; days 1-5'},400,h);
+  if(!Array.isArray(keys)||!keys.length||keys.length>12||keys.some(k=>!validPaperKey(k))||new Set(keys).size!==keys.length||![1,5,15,60].includes(tf)||!Number.isInteger(days)||days<1||days>10)
+    return json({ok:false,error:'send 1-12 unique verified instrument keys; timeframe 1/5/15/60; days 1-10'},400,h);
+  const runId = crypto.randomUUID();
   try {
     const feed=env.FEED_HUB.getByName('main');
     const savedKeys = await feed.fetch(new Request('https://hub/analyzer-keys', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ownerSub:who.sub,keys}) }));
@@ -428,7 +464,22 @@ async function analyzerAutoScanRoute(req, env, h) {
     }
     results.sort((a,b)=>(b.score||0)-(a.score||0));
     const candidates=results.filter(x=>x.status==='CANDIDATE').slice(0,10);
-    return json({ok:true,mode:'DASHBOARD_SCAN_AND_CLOUDFLARE_BACKGROUND',timeframe:tf,checkedAt:Date.now(),scanned:results.length,candidateCount:candidates.length,candidates,results,limits:{maxInstruments:12,autoOrderExecution:false,backgroundWhenDashboardClosed:true,cronEveryMinutes:2},note:'The first successful scan saves the selected watchlist for scheduled Cloudflare background scans. Candidates are research outputs only; no trade is opened. PaperHub remains the only authority for every Paper entry.'},200,h);
+    let performanceLedger = { ok:false, error:'D1 binding AI_BOAT_DB is missing' };
+    try {
+      if (env.AI_BOAT_DB) {
+        const checkedAt = Date.now();
+        let inserted = 0, attempted = 0;
+        for (const item of results) {
+          const saved = await persistPerformanceRun(env.AI_BOAT_DB,{ownerSub:who.sub,runId,instrumentKey:item.instrumentKey,results:Array.isArray(item.tools)?item.tools:[],checkedAt,mode:'DASHBOARD'});
+          inserted += saved.inserted; attempted += saved.attempted || 0;
+        }
+        performanceLedger = {ok:true,runId,inserted,attempted,duplicateSafe:true};
+      }
+    } catch (e) {
+      console.error('[AI-BOAT PERFORMANCE] write_failed',{message:errMsg(e)});
+      performanceLedger = {ok:false,runId,error:'Ledger migration missing or D1 write failed'};
+    }
+    return json({ok:true,runId,performanceLedger,mode:'DASHBOARD_SCAN_AND_CLOUDFLARE_BACKGROUND',timeframe:tf,checkedAt:Date.now(),scanned:results.length,candidateCount:candidates.length,candidates,results,limits:{maxInstruments:12,autoOrderExecution:false,backgroundWhenDashboardClosed:true,cronEveryMinutes:2},note:'The first successful scan saves the selected watchlist for scheduled Cloudflare background scans. Candidates are research outputs only; no trade is opened. PaperHub remains the only authority for every Paper entry.'},200,h);
   } catch(e) {
     console.error('[AI-BOAT AUTO ANALYZER] scan_failed',{message:String(e&&e.message||e).slice(0,140)});
     return json({ok:false,error:'Automatic Analyzer scan failed safely; no trade was proposed.'},503,h);
@@ -478,6 +529,11 @@ async function runOwnerBackgroundScan(env, ownerSub, keys, feed) {
   }
   results.sort((a, b) => (b.score || 0) - (a.score || 0));
   const snapshot = { mode: 'CLOUDFLARE_BACKGROUND', ownerSub, checkedAt: Date.now(), scanned: results.length, candidateCount: results.filter(x => x.status === 'CANDIDATE').length, results, candidates: results.filter(x => x.status === 'CANDIDATE').slice(0, 10), limits: { maxInstruments: 12, autoOrderExecution: false }, note: 'Background research only. No Paper position is opened; PaperHub remains authoritative.' };
+  const runId = crypto.randomUUID();
+  snapshot.runId = runId;
+  try {
+    if (env.AI_BOAT_DB) for (const item of results) if (Array.isArray(item.tools)) await persistPerformanceRun(env.AI_BOAT_DB,{ownerSub,runId,instrumentKey:item.instrumentKey,results:item.tools,checkedAt:snapshot.checkedAt,mode:'BACKGROUND'});
+  } catch (e) { console.error('[AI-BOAT PERFORMANCE] background_write_failed',{message:errMsg(e)}); snapshot.performanceLedger = {ok:false,error:'D1 ledger write failed'}; }
   await feed.fetch(new Request('https://hub/analyzer-results', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ownerSub, snapshot }) }));
   return snapshot;
 }
@@ -514,6 +570,7 @@ export default {
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
+      if (p === '/api/analyzer/performance') return analyzerPerformanceRoute(req, env, url, h);
       if (p === '/api/analyzer/evaluate') return analyzerRoute(req, env, url, h);
       if (p === '/api/analyzer/auto-scan') return analyzerAutoScanRoute(req, env, h);
       if (p === '/api/analyzer/background-results') {

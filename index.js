@@ -10,6 +10,9 @@ import { run13Tools } from './analyzer-tools.js';
 import { isIndiaMarketWindow, filterKeysForOpenExchanges } from './analyzer-scheduler.js';
 import { fetchAnalyzerProviderData, getUpstoxExchangeStatus } from './analyzer-providers.js';
 import { persistPerformanceRun, summarizePerformanceRows } from './performance.js';
+import { fetchOfficialUniverse } from './market-universe.js';
+import { chunks, normalizeQuoteMap, buildOperatorCandidates, calculateMarketMood, classifyOperatorPattern, MARKET_INDEX_KEYS } from './market-discovery.js';
+import { fetchHistoricalCandlesV3, evaluateMultiTimeframeConfirmation, quoteForAnalyzer, mapMarketToolBucket } from './historical-analysis.js';
 
 const AUTH_URL = 'https://api.upstox.com/v3/feed/market-data-feed/authorize';
 const RANK = { ltpc: 0, option_greeks: 1, full: 2, full_d30: 3 };
@@ -538,6 +541,184 @@ async function runOwnerBackgroundScan(env, ownerSub, keys, feed) {
   return snapshot;
 }
 
+async function refreshMarketUniverse(db, now) {
+  const state = await db.prepare('SELECT master_updated_at FROM market_scan_state WHERE id=1').first();
+  if (Number(state?.master_updated_at||0) > now - 24*60*60*1000) return { refreshed:false };
+  const universe = await fetchOfficialUniverse(fetch, now);
+  if (!universe.cash.length) throw new Error('official master contained no eligible NSE/BSE cash equities');
+  // Upsert first; stale rows are deleted only after every insert batch succeeds.
+  for (const batch of chunks(universe.cash,500)) {
+    await db.batch(batch.map(x=>db.prepare('INSERT INTO market_universe(instrument_key,exchange,symbol,name,isin,underlying_key,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(instrument_key) DO UPDATE SET exchange=excluded.exchange,symbol=excluded.symbol,name=excluded.name,isin=excluded.isin,underlying_key=excluded.underlying_key,updated_at=excluded.updated_at').bind(x.instrumentKey,x.exchange,x.symbol,x.name,x.isin,x.underlyingKey,now)));
+  }
+  for (const batch of chunks(universe.futures,500)) {
+    await db.batch(batch.map(x=>db.prepare('INSERT INTO market_futures(instrument_key,underlying_key,expiry,exchange,symbol,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(instrument_key) DO UPDATE SET underlying_key=excluded.underlying_key,expiry=excluded.expiry,exchange=excluded.exchange,symbol=excluded.symbol,updated_at=excluded.updated_at').bind(x.instrumentKey,x.underlyingKey,x.expiry,x.exchange,x.symbol,now)));
+  }
+  await db.batch([
+    db.prepare('DELETE FROM market_universe WHERE updated_at < ?').bind(now),
+    db.prepare('DELETE FROM market_futures WHERE updated_at < ?').bind(now),
+    db.prepare('UPDATE market_scan_state SET cursor=0,universe_count=?,master_updated_at=?,last_error=? WHERE id=1').bind(universe.cash.length,now,'')
+  ]);
+  return { refreshed:true,cashCount:universe.cash.length,futureCount:universe.futures.length };
+}
+
+async function fetchUpstoxFullQuotes(env, keys) {
+  if (!keys.length) return new Map();
+  const token=String(env.AI_BOAT_UPSTOX_ANALYTICS_TOKEN||'').trim();
+  if(!token) throw new Error('Upstox analytics token is not configured');
+  const url='https://api.upstox.com/v3/market-quote/quotes?instrument_key='+encodeURIComponent(keys.join(','));
+  const r=await fetch(url,{headers:{Authorization:'Bearer '+token,Accept:'application/json'},signal:AbortSignal.timeout(12000)});
+  if(r.status===429)throw new Error('Upstox quote rate limit reached');
+  if(!r.ok)throw new Error('Upstox full quote request failed: HTTP '+r.status);
+  const j=await r.json();
+  if(j.status!=='success'||!j.data||typeof j.data!=='object')throw new Error('Upstox full quote response was invalid');
+  return normalizeQuoteMap(j.data);
+}
+
+async function runFullMarketDiscovery(env) {
+  const db=env.AI_BOAT_DB, now=Date.now();
+  if(!db)return {skipped:'D1_BINDING_MISSING'};
+  if(!isIndiaMarketWindow(now))return {skipped:'OUTSIDE_IST_MARKET_WINDOW'};
+  const marketStatuses=await getUpstoxExchangeStatus(env);
+  if(!marketStatuses||!Object.values(marketStatuses).some(x=>x==='NORMAL_OPEN'))return {skipped:'UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE'};
+  const master=await refreshMarketUniverse(db,now);
+  const state=await db.prepare('SELECT cursor,universe_count,cycle_number FROM market_scan_state WHERE id=1').first();
+  const total=Number(state?.universe_count||0);
+  if(!total)return {skipped:'UNIVERSE_EMPTY'};
+  const cursor=Number(state?.cursor||0);
+  const page=await db.prepare('SELECT instrument_key,symbol,exchange,underlying_key FROM market_universe ORDER BY instrument_key LIMIT 500 OFFSET ?').bind(cursor).all();
+  const cashRows=page.results||[];
+  if(!cashRows.length){await db.prepare('UPDATE market_scan_state SET cursor=0,cycle_number=cycle_number+1,last_cycle_completed_at=? WHERE id=1').bind(now).run();return {scanned:0,cycleCompleted:true};}
+  const underlying=[...new Set(cashRows.map(x=>x.underlying_key))];
+  const futures=[];
+  for(const group of chunks(underlying,90)){
+    const marks=group.map(()=>'?').join(',');
+    const q=await db.prepare(`SELECT instrument_key,underlying_key FROM market_futures WHERE expiry>? AND underlying_key IN (${marks}) ORDER BY expiry`).bind(now,...group).all();
+    futures.push(...(q.results||[]));
+  }
+  const futureByUnderlying=new Map();
+  for(const f of futures)if(!futureByUnderlying.has(f.underlying_key))futureByUnderlying.set(f.underlying_key,f.instrument_key);
+  const futureKeys=[...new Set([...futureByUnderlying.values()])];
+  const quoteKeys=[...cashRows.map(x=>x.instrument_key),...futureKeys,...MARKET_INDEX_KEYS];
+  const quoteMap=new Map();
+  for(const group of chunks([...new Set(quoteKeys)],500)){
+    const got=await fetchUpstoxFullQuotes(env,group);for(const [k,v] of got)quoteMap.set(k,v);
+  }
+  const combined=cashRows.map(row=>({cash:{...(quoteMap.get(row.instrument_key)||{}),instrumentKey:row.instrument_key,symbol:row.symbol,exchange:row.exchange},future:quoteMap.get(futureByUnderlying.get(row.underlying_key))||null}));
+  const candidates=buildOperatorCandidates(combined);
+  const statements=[];
+  for(const row of cashRows){
+    const q=quoteMap.get(row.instrument_key);if(!q)continue;
+    const f=quoteMap.get(futureByUnderlying.get(row.underlying_key))||null;
+    statements.push(db.prepare('INSERT INTO market_scan_quotes(instrument_key,symbol,exchange,last_price,prev_close,volume,oi,previous_oi,future_oi,future_previous_oi,quote_timestamp,scanned_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instrument_key) DO UPDATE SET symbol=excluded.symbol,exchange=excluded.exchange,last_price=excluded.last_price,prev_close=excluded.prev_close,volume=excluded.volume,oi=excluded.oi,previous_oi=excluded.previous_oi,future_oi=excluded.future_oi,future_previous_oi=excluded.future_previous_oi,quote_timestamp=excluded.quote_timestamp,scanned_at=excluded.scanned_at').bind(row.instrument_key,row.symbol,row.exchange,q.lastPrice,q.prevClose,q.volume,q.oi,q.previousOi,f?.oi??null,f?.previousOi??null,q.timestamp,now));
+  }
+  for(const group of chunks(statements,100))await db.batch(group);
+  const next=cursor+cashRows.length;
+  const wrapped=next>=total;
+  await db.prepare('UPDATE market_scan_state SET cursor=?,last_batch_at=?,last_cycle_completed_at=CASE WHEN ?=1 THEN ? ELSE last_cycle_completed_at END,cycle_number=cycle_number+? ,last_error=? WHERE id=1').bind(wrapped?0:next,now,wrapped?1:0,now,wrapped?1:0,'').run();
+  const istNow=new Date(now+19800000);const sessionStart=Date.UTC(istNow.getUTCFullYear(),istNow.getUTCMonth(),istNow.getUTCDate())-19800000;
+  // Build a true whole-universe turnover percentile only after every cash-equity page has been scanned.
+  let cycleCandidates=[];
+  if(wrapped){
+    const all=await db.prepare('SELECT instrument_key,symbol,exchange,last_price,prev_close,volume,future_oi,future_previous_oi FROM market_scan_quotes WHERE scanned_at>=?').bind(sessionStart).all();
+    const fullRows=(all.results||[]).map(x=>({cash:{instrumentKey:x.instrument_key,symbol:x.symbol,exchange:x.exchange,lastPrice:x.last_price,prevClose:x.prev_close,volume:x.volume},future:x.future_oi!==null&&x.future_previous_oi!==null?{oi:x.future_oi,previousOi:x.future_previous_oi}:null}));
+    cycleCandidates=buildOperatorCandidates(fullRows).filter(x=>x.status==='CANDIDATE').slice(0,100);
+    const writes=[db.prepare('DELETE FROM market_shortlist')];
+    for(const c of cycleCandidates)writes.push(db.prepare('INSERT INTO market_shortlist(instrument_key,symbol,exchange,score,status,pattern,price_change_pct,oi_change_pct,turnover,reasons_json,last_price,volume,future_oi,future_previous_oi,quote_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(c.instrumentKey,c.symbol,c.exchange,c.score,c.status,c.operator.pattern,c.operator.priceChangePct,c.operator.oiChangePct,c.turnover,JSON.stringify([c.liquid?'TOP_30_PERCENT_TURNOVER':'TURNOVER_RANK',c.operator.pattern]),c.lastPrice,c.volume,fullRows.find(x=>x.cash.instrumentKey===c.instrumentKey)?.future?.oi??null,fullRows.find(x=>x.cash.instrumentKey===c.instrumentKey)?.future?.previousOi??null,null,now,now+60*60*1000));
+    for(const group of chunks(writes,100))await db.batch(group);
+  }
+  // Keep the selected candidates fresh every Cron run; do not rescan the whole universe for monitoring.
+  const watch=await db.prepare('SELECT s.instrument_key,s.symbol,s.exchange,u.underlying_key FROM market_shortlist s JOIN market_universe u ON u.instrument_key=s.instrument_key WHERE s.expires_at>? ORDER BY s.score DESC LIMIT 100').bind(now).all();
+  const watchRows=watch.results||[];
+  if(watchRows.length){
+    const under=[...new Set(watchRows.map(x=>x.underlying_key))], fMap=new Map();
+    for(const group of chunks(under,90)){const q=await db.prepare(`SELECT instrument_key,underlying_key FROM market_futures WHERE expiry>? AND underlying_key IN (${group.map(()=>'?').join(',')}) ORDER BY expiry`).bind(now,...group).all();for(const f of q.results||[])if(!fMap.has(f.underlying_key))fMap.set(f.underlying_key,f.instrument_key)}
+    const keys=[...new Set([...watchRows.map(x=>x.instrument_key),...fMap.values()])];const fresh=new Map();for(const group of chunks(keys,500)){const got=await fetchUpstoxFullQuotes(env,group);for(const [k,v] of got)fresh.set(k,v)}
+    const monitorRows=watchRows.map(w=>({w,c:fresh.get(w.instrument_key),f:fresh.get(fMap.get(w.underlying_key))})).filter(x=>x.c);
+    const ranked=buildOperatorCandidates(monitorRows.map(x=>({cash:{...x.c,instrumentKey:x.w.instrument_key,symbol:x.w.symbol,exchange:x.w.exchange},future:x.f})));
+    const rankByKey=new Map(ranked.map(x=>[x.instrumentKey,x]));const updates=[];
+    for(const x of monitorRows){const c=x.c,f=x.f,rank=rankByKey.get(x.w.instrument_key);if(!rank)continue;const op=rank.operator;const nextStatus=rank.status==='CANDIDATE'?'CANDIDATE':(op.status==='N/A'?'WAIT':'DATA_READY');updates.push(db.prepare('UPDATE market_shortlist SET score=?,last_price=?,volume=?,future_oi=?,future_previous_oi=?,quote_at=?,price_change_pct=?,oi_change_pct=?,pattern=?,status=?,turnover=?,updated_at=?,expires_at=? WHERE instrument_key=?').bind(rank.score,c.lastPrice,c.volume,f?.oi??null,f?.previousOi??null,c.timestamp,op.priceChangePct,op.oiChangePct,op.pattern,nextStatus,rank.turnover,now,now+60*60*1000,x.w.instrument_key));}
+    for(const group of chunks(updates,100))await db.batch(group);
+  }
+  // Breadth is calculated over quotes refreshed in today's IST session, not yesterday's cached rows.
+  const all=await db.prepare('SELECT instrument_key,last_price,prev_close FROM market_scan_quotes WHERE scanned_at>=?').bind(sessionStart).all();
+  const breadthRows=(all.results||[]).map(x=>({lastPrice:x.last_price,prevClose:x.prev_close}));
+  const indexQuotes=new Map(MARKET_INDEX_KEYS.map(k=>[k,quoteMap.get(k)]).filter(x=>x[1]));
+  if(indexQuotes.size<2){const extra=await fetchUpstoxFullQuotes(env,MARKET_INDEX_KEYS);for(const [k,v] of extra)indexQuotes.set(k,v);}
+  const mood=calculateMarketMood(indexQuotes,breadthRows);
+  await db.prepare('INSERT INTO market_mood(id,mood,score,details_json,checked_at) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET mood=excluded.mood,score=excluded.score,details_json=excluded.details_json,checked_at=excluded.checked_at').bind(mood.mood,mood.score,JSON.stringify(mood),now).run();
+  await db.prepare('DELETE FROM market_shortlist WHERE expires_at<?').bind(now).run();
+  return {scanned:cashRows.length,universeCount:total,cursor:wrapped?0:next,cycleCompleted:wrapped,candidateCount:cycleCandidates.length,monitored:watchRows.length,mood:mood.mood,master,...(wrapped?{cycleNumber:Number(state?.cycle_number||0)+1}:{})};
+}
+
+async function marketDiscoveryStatusRoute(req,env,h){
+  if(req.method!=='GET')return json({ok:false,error:'method not allowed'},405,{...h,allow:'GET'});
+  const who=await verifyGoogle(req,env);if(!who.ok)return json({ok:false,error:who.error,code:who.code||'AUTH_FAILED'},who.status,h);
+  try{
+    const db=env.AI_BOAT_DB;if(!db)return json({ok:false,error:'D1 binding missing'},503,h);
+    const state=await db.prepare('SELECT cursor,universe_count,master_updated_at,last_batch_at,last_cycle_completed_at,cycle_number,last_error FROM market_scan_state WHERE id=1').first();
+    const mood=await db.prepare('SELECT mood,score,details_json,checked_at FROM market_mood WHERE id=1').first();
+    const shortlist=await db.prepare("SELECT instrument_key,symbol,exchange,score,status,pattern,price_change_pct,oi_change_pct,turnover,last_price,volume,future_oi,future_previous_oi,quote_at,updated_at FROM market_shortlist WHERE expires_at>? AND status='CANDIDATE' ORDER BY score DESC LIMIT 100").bind(Date.now()).all();
+    return json({ok:true,source:'UPSTOX_FULL_MARKET_QUOTES_V3',state:state||null,mood:mood?{...mood,details:(()=>{try{return JSON.parse(mood.details_json)}catch{return {}}})()}:null,shortlist:shortlist.results||[],limits:{quoteBatchSize:500,oneBatchPerCron:true,autoOrderExecution:false,liveTrading:'LOCKED'},note:'Market discovery scans one 500-instrument cash-equity batch per Cron run. It does not place orders. OI is N/A when no valid nearest futures quote is available.'},200,h);
+  }catch(e){console.error('[AI-BOAT MARKET] status_failed',{message:errMsg(e)});return json({ok:false,error:'Market discovery status unavailable; apply migration 0003 and retry'},503,h);}
+}
+
+
+async function runFullMarketHistoricalAnalysis(env) {
+  const db=env.AI_BOAT_DB, now=Date.now();
+  if(!db)return {skipped:'D1_BINDING_MISSING'};
+  if(!isIndiaMarketWindow(now))return {skipped:'OUTSIDE_IST_MARKET_WINDOW'};
+  const marketStatuses=await getUpstoxExchangeStatus(env);
+  if(!marketStatuses||!Object.values(marketStatuses).some(x=>x==='NORMAL_OPEN'))return {skipped:'UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE'};
+  const batch=await db.prepare(`SELECT s.instrument_key,s.symbol,s.exchange,s.score FROM market_shortlist s LEFT JOIN market_analysis_results r ON r.instrument_key=s.instrument_key WHERE s.expires_at>? AND s.status='CANDIDATE' AND (r.checked_at IS NULL OR r.checked_at<?) ORDER BY CASE WHEN r.checked_at IS NULL THEN 0 ELSE 1 END ASC,r.checked_at ASC,s.score DESC LIMIT 5`).bind(now,now-15*60*1000).all();
+  const candidates=batch.results||[];
+  if(!candidates.length)return {analyzed:0,skipped:'NO_DUE_SHORTLIST_CANDIDATES'};
+  const keys=candidates.map(x=>x.instrument_key);
+  const provider=await fetchAnalyzerProviderData(env,keys).catch(()=>({news:{},earnings:{},shareholding:{},newsError:'Provider request failed',fundamentalsError:'Provider request failed'}));
+  const quotes=await fetchUpstoxFullQuotes(env,keys).catch(()=>new Map());
+  let analyzed=0;
+  for(const item of candidates){
+    const key=item.instrument_key, quote=quoteForAnalyzer(quotes.get(key),now);
+    const settled=await Promise.allSettled([
+      fetchHistoricalCandlesV3(env,key,'minutes',5,now),
+      fetchHistoricalCandlesV3(env,key,'minutes',15,now),
+      fetchHistoricalCandlesV3(env,key,'hours',1,now)
+    ]);
+    const candles5m=settled[0].status==='fulfilled'?settled[0].value:[];
+    const candles15m=settled[1].status==='fulfilled'?settled[1].value:[];
+    const candles1h=settled[2].status==='fulfilled'?settled[2].value:[];
+    const symbol=item.symbol||key;
+    const technical=evaluateAnalyzer({instrumentKey:key,symbol,candles:candles5m,quote,timeframe:5,now});
+    const confirmation=evaluateMultiTimeframeConfirmation({candles5m,candles15m,candles1h,technicalStatus:technical.status,technicalDirection:technical.direction});
+    const disclosures={
+      news:provider.news||{}, earnings:provider.earnings||{},
+      shareholding:provider.shareholding?.[key]||[], insider:[],
+      newsError:provider.newsError, fundamentalsError:provider.fundamentalsError
+    };
+    const tools=run13Tools({instrumentKey:key,candles:candles5m,quote,technical,paperState:null,disclosures,timeframeConfirmation:confirmation,now});
+    const fetchErrors=settled.map((x,i)=>x.status==='rejected'?['5m','15m','1H'][i]+': '+errMsg(x.reason):null).filter(Boolean);
+    const result={...tools,technical,marketDiscovery:{score:item.score,source:'UPSTOX_FULL_MARKET_QUOTES_V3'},historical:{source:'UPSTOX_HISTORICAL_CANDLE_V3',timeframes:{'5m':{count:candles5m.length,error:fetchErrors.find(x=>x.startsWith('5m'))||null},'15m':{count:candles15m.length,error:fetchErrors.find(x=>x.startsWith('15m'))||null},'1H':{count:candles1h.length,error:fetchErrors.find(x=>x.startsWith('1H'))||null}},partialCandlesExcluded:true},checkedAt:now};
+    const status=confirmation.status==='PASS'&&tools.status==='CANDIDATE'?'CANDIDATE':'WAIT';
+    await db.prepare(`INSERT INTO market_analysis_results(instrument_key,symbol,exchange,score,status,direction,confirmation_status,result_json,checked_at,source) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instrument_key) DO UPDATE SET symbol=excluded.symbol,exchange=excluded.exchange,score=excluded.score,status=excluded.status,direction=excluded.direction,confirmation_status=excluded.confirmation_status,result_json=excluded.result_json,checked_at=excluded.checked_at,source=excluded.source`).bind(key,symbol,item.exchange,item.score,status,status==='CANDIDATE'?tools.direction:'NONE',confirmation.status,JSON.stringify(result),now,'UPSTOX_V3_HISTORICAL').run();
+    const runId='FM2-'+now+'-'+key.replace('|','-');
+    const toolWrites=(tools.tools||[]).map((tool,index)=>db.prepare(`INSERT OR IGNORE INTO market_tool_results(run_id,instrument_key,symbol,tool_name,tool_index,status,bucket,checked_at,mode,result_json) VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(runId,key,symbol,String(tool.name||'Unknown Tool'),index+1,String(tool.status||'OTHER'),mapMarketToolBucket(tool.status),now,'FULL_MARKET_PHASE_2',JSON.stringify(tool)));
+    for(const group of chunks(toolWrites,100)) if(group.length) await db.batch(group);
+    analyzed++;
+  }
+  await db.prepare('UPDATE market_analysis_state SET last_batch_at=?,last_error=?,analyzed_count=analyzed_count+? WHERE id=1').bind(now,'',analyzed).run();
+  return {analyzed,requested:candidates.length,maxPerCron:5,source:'UPSTOX_HISTORICAL_CANDLE_V3',liveTrading:'OFF_LOCKED'};
+}
+
+async function marketAnalysisStatusRoute(req,env,h){
+  if(req.method!=='GET')return json({ok:false,error:'method not allowed'},405,{...h,allow:'GET'});
+  const who=await verifyGoogle(req,env);if(!who.ok)return json({ok:false,error:who.error,code:who.code||'AUTH_FAILED'},who.status,h);
+  try{
+    const db=env.AI_BOAT_DB;if(!db)return json({ok:false,error:'D1 binding missing'},503,h);
+    const state=await db.prepare('SELECT last_batch_at,last_error,analyzed_count FROM market_analysis_state WHERE id=1').first();
+    const rows=await db.prepare('SELECT r.instrument_key,r.symbol,r.exchange,r.score,r.status,r.direction,r.confirmation_status,r.result_json,r.checked_at,r.source FROM market_analysis_results r JOIN market_shortlist s ON s.instrument_key=r.instrument_key WHERE s.expires_at>? ORDER BY r.score DESC,r.checked_at DESC LIMIT 100').bind(Date.now()).all();
+    return json({ok:true,state:state||null,results:(rows.results||[]).map(x=>({...x,result:(()=>{try{return JSON.parse(x.result_json)}catch{return null}})()})),limits:{maxInstrumentsPerCron:5,liveTrading:'OFF_LOCKED',ordersPlaced:false},note:'Only completed 5m/15m/1H candles are used. Any missing/stale quote or unconfirmed timeframe remains WAIT.'},200,h);
+  }catch(e){console.error('[AI-BOAT ANALYSIS] status_failed',{message:errMsg(e)});return json({ok:false,error:'Market analysis status unavailable; apply migration 0004'},503,h);}
+}
+
 async function runBackgroundScheduler(env) {
   const now = Date.now();
   if (!isIndiaMarketWindow(now)) return { skipped: 'OUTSIDE_IST_MARKET_WINDOW' };
@@ -562,7 +743,7 @@ async function runBackgroundScheduler(env) {
 
 
 export default {
-  async scheduled(controller, env, ctx) { ctx.waitUntil(runBackgroundScheduler(env).catch(e => { console.error('[AI-BOAT CRON] failed safely', { message: errMsg(e) }); })); },
+  async scheduled(controller, env, ctx) { const marketTask=runFullMarketDiscovery(env).catch(async e=>{try{if(env.AI_BOAT_DB)await env.AI_BOAT_DB.prepare('UPDATE market_scan_state SET last_error=? WHERE id=1').bind(errMsg(e)).run();}catch(_){}throw e;}); const analysisTask=runFullMarketHistoricalAnalysis(env).catch(async e=>{try{if(env.AI_BOAT_DB)await env.AI_BOAT_DB.prepare('UPDATE market_analysis_state SET last_error=? WHERE id=1').bind(errMsg(e)).run();}catch(_){}throw e;});ctx.waitUntil(Promise.allSettled([runBackgroundScheduler(env),marketTask,analysisTask]).then(r=>{for(const x of r)if(x.status==='rejected')console.error('[AI-BOAT CRON] task failed safely',{message:errMsg(x.reason)});})); },
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname, h = cors(req, env);
     try {
@@ -570,6 +751,8 @@ export default {
       if (p === '/health') return json({ ok: true, worker: 'ai-boat', time: new Date().toISOString() }, 200, h);
       if (p === '/test') return new Response(TEST_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss:" } });
       if (p === '/api/auth/google' || p === '/api/cloud/snapshot' || p === '/api/cloud/clear') return cloudRoute(req, env, p, h);
+      if (p === '/api/market/discovery/status') return marketDiscoveryStatusRoute(req,env,h);
+      if (p === '/api/market/analysis/status') return marketAnalysisStatusRoute(req,env,h);
       if (p === '/api/analyzer/performance') return analyzerPerformanceRoute(req, env, url, h);
       if (p === '/api/analyzer/evaluate') return analyzerRoute(req, env, url, h);
       if (p === '/api/analyzer/auto-scan') return analyzerAutoScanRoute(req, env, h);

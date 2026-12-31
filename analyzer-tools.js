@@ -32,7 +32,7 @@ export function analyzeIndiaInsiderDisclosures(records = []) {
   return report('Pelosi', 'DATA_READY', { count: rows.length, disclosures: rows.slice(-50).map(r=>({exchange:String(r.exchange).toUpperCase(),filingDate:r.filingDate,transactionDate:r.transactionDate,personCategory:r.personCategory,transaction:String(r.transaction).toUpperCase(),quantity:Number(r.quantity),valueINR:safeNum(r.valueINR)})), source:'SEBI PIT Regulation 7(2)/7(3); public filing date may lag transaction date', sourceUrls:[INDIA_DISCLOSURE_SOURCES.nseInsiderTrading,INDIA_DISCLOSURE_SOURCES.bseInsiderTrading] });
 }
 
-export function run13Tools({ instrumentKey, candles = [], quote = null, technical = {}, paperState = null, disclosures = {}, now = Date.now() } = {}) {
+export function run13Tools({ instrumentKey, candles = [], quote = null, technical = {}, paperState = null, disclosures = {}, timeframeConfirmation = null, now = Date.now() } = {}) {
   const validCandles = Array.isArray(candles) ? candles.filter(c=>c&&[c.t,c.o,c.h,c.l,c.c].every(finite)&&c.h>=c.l&&c.c>0) : [];
   const closes=validCandles.map(c=>c.c), last=closes.at(-1), prev=closes.at(-2);
   const quoteFresh=!!(quote&&finite(quote.ltp)&&quote.ltp>0&&finite(quote.receivedAt)&&finite(quote.ltt)&&now-quote.receivedAt<=10000&&now-quote.ltt<=10000);
@@ -44,7 +44,7 @@ export function run13Tools({ instrumentKey, candles = [], quote = null, technica
   const reports=[];
   // 1 Scanner
   const scannerScore=(technical.status==='PASS'?40:0)+(quoteFresh?20:0)+(volumeRatio!==null&&volumeRatio>=1.1?15:0)+(validCandles.length>=60?15:0)+(Number.isFinite(atr)&&atr>0?10:0);
-  reports.push(report('Scanner',quoteFresh&&validCandles.length>=60?'DATA_READY':'WAIT',{score:scannerScore,reason:quoteFresh?'Scored only from this exact subscribed instrument tick and candles.':'Fresh exact-instrument quote is missing.'}));
+  reports.push(report('Scanner',quoteFresh&&validCandles.length>=60&&(!timeframeConfirmation||timeframeConfirmation.status==='PASS')?'DATA_READY':'WAIT',{score:scannerScore,reason:!quoteFresh?'Fresh exact-instrument quote is missing.':timeframeConfirmation&&timeframeConfirmation.status!=='PASS'?'5m/15m/1H confirmation is not PASS.':'Scored only from this exact instrument tick and completed candles.',timeframeConfirmation:timeframeConfirmation||null}));
   // 2 Entry Timer
   reports.push(report('Entry Timer',quoteFresh&&last>0?'DATA_READY':'WAIT',{lastCompletedClose:last??null,livePrice:quoteFresh?quote.ltp:null,extensionPct:last&&quoteFresh?Math.round((quote.ltp/last-1)*10000)/100:null,rule:'No chase entry; compare live price with last completed candle.'}));
   // 3 Exit Planner
@@ -71,6 +71,6 @@ export function run13Tools({ instrumentKey, candles = [], quote = null, technica
   reports.push(analyzeIndiaShareholding(disclosures.shareholding||[]));
   // 13 Pelosi-style India public insider disclosure watcher
   reports.push(analyzeIndiaInsiderDisclosures(disclosures.insider||[]));
-  const actionable = technical.status==='PASS' && quoteFresh && scannerScore>=75;
-  return { toolCount:13, instrumentKey, score:scannerScore, status: actionable?'CANDIDATE':'WAIT', direction: actionable?technical.direction:'NONE', tools:reports, dataCoverage:{marketData:quoteFresh?'FRESH':'STALE_OR_MISSING',historicalCandles:validCandles.length,news:newsRows.length?'UPSTOX_API':disclosures.newsError?'SOURCE_ERROR':'NO_RECENT_NEWS',fundamentals:earnings?'UPSTOX_API':disclosures.fundamentalsError?'SOURCE_ERROR':'NO_DATA',shareholding:reports[11].status,insiderDisclosures:reports[12].status}, tradeExecution:false, paperHubIsFinalRiskAuthority:true };
+  const actionable = technical.status==='PASS' && quoteFresh && scannerScore>=75 && (!timeframeConfirmation || timeframeConfirmation.status==='PASS');
+  return { toolCount:13, instrumentKey, score:scannerScore, status: actionable?'CANDIDATE':'WAIT', direction: actionable?technical.direction:'NONE', timeframeConfirmation:timeframeConfirmation||{status:'NOT_REQUESTED'}, tools:reports, dataCoverage:{marketData:quoteFresh?'FRESH':'STALE_OR_MISSING',historicalCandles:validCandles.length,news:newsRows.length?'UPSTOX_API':disclosures.newsError?'SOURCE_ERROR':'NO_RECENT_NEWS',fundamentals:earnings?'UPSTOX_API':disclosures.fundamentalsError?'SOURCE_ERROR':'NO_DATA',shareholding:reports[11].status,insiderDisclosures:reports[12].status}, tradeExecution:false, paperHubIsFinalRiskAuthority:true };
 }

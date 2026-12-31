@@ -1,11 +1,11 @@
 {
   "name": "ai-boat-worker",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.js",
-    "check": "node --check index.js && node --check paper-hub.js && node --check history.js && node --check proto.js && node --check fixtures.js && node scripts/check-dashboard.mjs",
+    "check": "node --check index.js && node --check paper-hub.js && node --check history.js && node --check proto.js && node --check fixtures.js && node --check performance.js && node --check market-discovery.js && node --check market-universe.js && node --check historical-analysis.js && node Scripts/check-dashboard.mjs",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {

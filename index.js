@@ -574,13 +574,25 @@ async function fetchUpstoxFullQuotes(env, keys) {
   return normalizeQuoteMap(j.data);
 }
 
-async function runFullMarketDiscovery(env) {
+export async function runFullMarketDiscovery(env) {
   const db=env.AI_BOAT_DB, now=Date.now();
   if(!db)return {skipped:'D1_BINDING_MISSING'};
-  if(!isIndiaMarketWindow(now))return {skipped:'OUTSIDE_IST_MARKET_WINDOW'};
-  const marketStatuses=await getUpstoxExchangeStatus(env);
-  if(!marketStatuses||!Object.values(marketStatuses).some(x=>x==='NORMAL_OPEN'))return {skipped:'UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE'};
+
+  // Instrument metadata is a static reference dataset, not a live-market quote.
+  // Import/refresh it even on weekends, holidays and outside trading hours so the
+  // first Cron after deployment can populate the universe without waiting for Monday.
   const master=await refreshMarketUniverse(db,now);
+  if(!isIndiaMarketWindow(now)){
+    const reason='SKIPPED: OUTSIDE_IST_MARKET_WINDOW; instrument master refresh checked';
+    await db.prepare('UPDATE market_scan_state SET last_error=? WHERE id=1').bind(reason).run();
+    return {skipped:'OUTSIDE_IST_MARKET_WINDOW',master};
+  }
+  const marketStatuses=await getUpstoxExchangeStatus(env);
+  if(!marketStatuses||!Object.values(marketStatuses).some(x=>x==='NORMAL_OPEN')){
+    const reason='SKIPPED: UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE';
+    await db.prepare('UPDATE market_scan_state SET last_error=? WHERE id=1').bind(reason).run();
+    return {skipped:'UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE',master};
+  }
   const state=await db.prepare('SELECT cursor,universe_count,cycle_number FROM market_scan_state WHERE id=1').first();
   const total=Number(state?.universe_count||0);
   if(!total)return {skipped:'UNIVERSE_EMPTY'};
@@ -663,12 +675,20 @@ async function marketDiscoveryStatusRoute(req,env,h){
 }
 
 
-async function runFullMarketHistoricalAnalysis(env) {
+export async function runFullMarketHistoricalAnalysis(env) {
   const db=env.AI_BOAT_DB, now=Date.now();
   if(!db)return {skipped:'D1_BINDING_MISSING'};
-  if(!isIndiaMarketWindow(now))return {skipped:'OUTSIDE_IST_MARKET_WINDOW'};
+  if(!isIndiaMarketWindow(now)){
+    const reason='SKIPPED: OUTSIDE_IST_MARKET_WINDOW';
+    await db.prepare('UPDATE market_analysis_state SET last_error=? WHERE id=1').bind(reason).run();
+    return {skipped:'OUTSIDE_IST_MARKET_WINDOW'};
+  }
   const marketStatuses=await getUpstoxExchangeStatus(env);
-  if(!marketStatuses||!Object.values(marketStatuses).some(x=>x==='NORMAL_OPEN'))return {skipped:'UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE'};
+  if(!marketStatuses||!Object.values(marketStatuses).some(x=>x==='NORMAL_OPEN')){
+    const reason='SKIPPED: UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE';
+    await db.prepare('UPDATE market_analysis_state SET last_error=? WHERE id=1').bind(reason).run();
+    return {skipped:'UPSTOX_EXCHANGE_MARKET_CLOSED_OR_STATUS_UNAVAILABLE'};
+  }
   const batch=await db.prepare(`SELECT s.instrument_key,s.symbol,s.exchange,s.score FROM market_shortlist s LEFT JOIN market_analysis_results r ON r.instrument_key=s.instrument_key WHERE s.expires_at>? AND s.status='CANDIDATE' AND (r.checked_at IS NULL OR r.checked_at<?) ORDER BY CASE WHEN r.checked_at IS NULL THEN 0 ELSE 1 END ASC,r.checked_at ASC,s.score DESC LIMIT 5`).bind(now,now-15*60*1000).all();
   const candidates=batch.results||[];
   if(!candidates.length)return {analyzed:0,skipped:'NO_DUE_SHORTLIST_CANDIDATES'};
@@ -743,7 +763,17 @@ async function runBackgroundScheduler(env) {
 
 
 export default {
-  async scheduled(controller, env, ctx) { const marketTask=runFullMarketDiscovery(env).catch(async e=>{try{if(env.AI_BOAT_DB)await env.AI_BOAT_DB.prepare('UPDATE market_scan_state SET last_error=? WHERE id=1').bind(errMsg(e)).run();}catch(_){}throw e;}); const analysisTask=runFullMarketHistoricalAnalysis(env).catch(async e=>{try{if(env.AI_BOAT_DB)await env.AI_BOAT_DB.prepare('UPDATE market_analysis_state SET last_error=? WHERE id=1').bind(errMsg(e)).run();}catch(_){}throw e;});ctx.waitUntil(Promise.allSettled([runBackgroundScheduler(env),marketTask,analysisTask]).then(r=>{for(const x of r)if(x.status==='rejected')console.error('[AI-BOAT CRON] task failed safely',{message:errMsg(x.reason)});})); },
+  async scheduled(controller, env, ctx) {
+    const startedAt=Date.now();
+    const marketTask=runFullMarketDiscovery(env).catch(async e=>{try{if(env.AI_BOAT_DB)await env.AI_BOAT_DB.prepare('UPDATE market_scan_state SET last_error=? WHERE id=1').bind(errMsg(e)).run();}catch(_){}throw e;});
+    const analysisTask=runFullMarketHistoricalAnalysis(env).catch(async e=>{try{if(env.AI_BOAT_DB)await env.AI_BOAT_DB.prepare('UPDATE market_analysis_state SET last_error=? WHERE id=1').bind(errMsg(e)).run();}catch(_){}throw e;});
+    const tasks=[['legacy_background',()=>runBackgroundScheduler(env)],['full_market_discovery',()=>marketTask],['historical_13_tools',()=>analysisTask]];
+    ctx.waitUntil(Promise.allSettled(tasks.map(([,run])=>run())).then(results=>{
+      const summary=results.map((r,i)=>({task:tasks[i][0],status:r.status,result:r.status==='fulfilled'?r.value?.skipped||r.value?.scanned||r.value?.analyzed||'completed':undefined,error:r.status==='rejected'?errMsg(r.reason):undefined}));
+      for(const x of results)if(x.status==='rejected')console.error('[AI-BOAT CRON] task failed safely',{message:errMsg(x.reason)});
+      console.log('[AI-BOAT CRON] invocation completed',{durationMs:Date.now()-startedAt,tasks:summary,liveTrading:'OFF_LOCKED',ordersPlaced:false});
+    }));
+  },
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname, h = cors(req, env);
     try {
